@@ -27,6 +27,7 @@ Isso já faz tudo:
 | Comando | Atalho | Descrição |
 |---------|--------|-----------|
 | `ipswap` | — | 🚀 **Plug-and-play**: proxy → OpenCode → limpa ao sair |
+| `ipswap go` | `g` | 🚀 Mesmo que `ipswap` (com suporte a `--no-watchdog` e `--no-global`) |
 | `ipswap proxy` | `p` | 🌐 Ativar proxy globalmente (fica ativo) |
 | `ipswap set <url>` | — | 🔧 Definir proxy manual |
 | `ipswap unset` | — | 🔧 Remover proxy global |
