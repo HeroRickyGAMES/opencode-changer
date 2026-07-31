@@ -14,11 +14,14 @@ ipswap
 
 Isso já faz tudo:
 1. Busca proxy funcional contra opencode.ai (cache persiste 5min)
-2. **Ativa proxy globalmente** (`.bashrc` + `systemctl --user`)
-3. Abre o OpenCode
-4. **Watchdog em background** testa o proxy a cada 25s
-5. Se o proxy cair, troca automaticamente e reinicia o OpenCode
-6. **Ao sair, remove o proxy global** — zero sujeira
+2. **Valida o proxy enviando um "Olá" ao OpenCode** (`timeout` de 10s)
+3. Se o OpenCode não responder, **descarta o proxy e tenta o próximo**
+4. **Se nenhum responder, busca mais proxies e continua tentando** até conseguir o "Olá" (não desiste)
+5. **Ativa proxy globalmente** (`.bashrc` + `systemctl --user`)
+6. Abre o OpenCode
+7. **Watchdog em background** testa o proxy a cada 25s
+8. Se o proxy cair, troca automaticamente e reinicia o OpenCode
+9. **Ao sair, remove o proxy global** — zero sujeira
 
 ---
 
@@ -34,7 +37,7 @@ Isso já faz tudo:
 | `ipswap ip` | `i` | 🌍 Mostrar IP (com e sem proxy) |
 | `ipswap list` | `l` | 📋 Listar proxies em cache |
 | `ipswap setup` | `s` | ⚙️ Diagnóstico completo |
-| `ipswap install` | — | 🚀 **Configurar num PC novo** (instala deps, PATH, .bashrc) |
+| `ipswap install` | — | 🚀 **Configurar num PC novo** (instala deps, PATH, .bashrc; suporta `--no-opencode`) |
 | `ipswap configure` | — | 🚀 Mesmo que install |
 | `ipswap help` | — | 📖 Ajuda |
 | `ipswap version` | — | 📦 Versão |
@@ -67,12 +70,15 @@ ipswap
 ├── Busca proxy do cache (se tiver, testa direto)
 ├── Cache vazio → busca de 10 fontes GitHub (200 proxies)
 ├── Testa contra opencode.ai (máx 80 concorrentes)
-├── Para ao encontrar 10 proxies funcionais
+├── Para ao encontrar 40 proxies funcionais
 ├── Ordena por latência
+├── Envia "Olá" ao OpenCode via proxy (timeout 10s)
+├── [não responde] → descarta proxy e tenta o próximo
+├── [lista esgotou] → busca mais proxies e continua (loop até dar OK)
 ├── Ativa proxy global (+ .bashrc + systemd)
 ├── Inicia watchdog (testa a cada 25s)
 ├── Abre OpenCode 🚀
-├── [se proxy cair] → watchdog troca proxy + reinicia
+├── [se proxy cair] → watchdog valida e troca proxy + reinicia
 └── [ao sair] → limpa proxy global
 ```
 
@@ -82,6 +88,9 @@ ipswap
 
 | Funcionalidade | Antes | Agora |
 |----------------|---------|------------|
+| Validação "Olá" no OpenCode | ❌ | ✅ Envia mensagem antes de abrir; descarta proxy que não responde (10s) |
+| Busca infinita até o OK | ❌ | ✅ Se nenhum responder, busca mais proxies e continua tentando |
+| Validação no comando `proxy` | ❌ | ✅ `ipswap proxy` também valida com "Olá" antes de ativar |
 | Watchdog automático | ❌ | ✅ Testa proxy a cada 25s, troca se cair |
 | Proxy global entre terminais | ❌ | ✅ `.bashrc` + `systemctl --user` |
 | Auto-cleanup plug-and-play | ❌ | ✅ Remove proxy ao sair |
@@ -120,10 +129,40 @@ ipswap
 
 O comando `ipswap install` faz tudo automaticamente:
 - Instala dependências (curl, etc.) via apt
+- Pergunta se quer instalar o OpenCode (não é pacote apt) — ou use `--no-opencode` para pular
 - Instala o Tor como fallback (opcional)
 - Configura `~/.bashrc` para carregar proxy global
 - Adiciona `~/.local/bin` ao PATH se necessário
 - Testa se está tudo funcionando
+
+> Se o OpenCode não estiver instalado, o `ipswap install` pergunta antes de baixar
+> (`curl -fsSL https://opencode.ai/install | bash`). Para pular a pergunta:
+> `ipswap install --no-opencode`.
+
+---
+
+## 🚀 Instalar o OpenCode
+
+O OpenCode é o programa que o ipswap protege contra rate limits. Ele **não é pacote apt** — instale de uma destas formas:
+
+```bash
+# Instalador oficial (Linux/macOS/Windows)
+curl -fsSL https://opencode.ai/install | bash
+
+# Ou via npm (se preferir)
+npm install -g opencode-ai
+```
+
+### Pular o OpenCode no install
+
+Se você já tem o OpenCode instalado, ou quer instalar depois:
+
+```bash
+ipswap install --no-opencode
+```
+
+O ipswap também **pergunta antes de baixar** o OpenCode quando ele não está
+instalado — responder `n` (ou dar Enter) pula a instalação.
 
 ---
 
@@ -131,6 +170,7 @@ O comando `ipswap install` faz tudo automaticamente:
 
 | Programa | Obrigatório? | Para quê? |
 |----------|-------------|-----------|
+| `opencode` | ✅ Sim | O programa protegido (instale via [instalador oficial](https://opencode.ai)) |
 | `curl` | ✅ Sim | Testar proxies e verificar IP |
 | `bash` 4+ | ✅ Sim | Script shell |
 | `systemctl` | ❌ Opcional | Propagar proxy para serviços systemd |

@@ -7,7 +7,12 @@
 set -eEuo pipefail
 trap 'cleanup; echo >&2; echo "  ✗ Erro inesperado. Execute: ipswap setup" >&2' ERR
 
-VERSION="2.0"
+VERSION="2.2"
+
+# Se executado via sudo, usa o home do usuário real (não /root)
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  export HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 2>/dev/null || eval echo "~$SUDO_USER")"
+fi
 
 # ---- Cores ----
 R="\033[31m" G="\033[32m" Y="\033[33m" C="\033[36m" B="\033[1m" N="\033[0m"
@@ -26,10 +31,13 @@ CACHE_TTL=300
 TEST_TIMEOUT=5
 MAX_PROXIES=200
 BATCH_SIZE=80
-MIN_WORKING=10
+MIN_WORKING=40
 WATCHDOG_INTERVAL=25
 AUTO_RESTART_DELAY=2
 MAX_RESTARTS=8
+OPENCODE_TEST_TIMEOUT=10
+HELLO_MESSAGE="Olá"
+POOL_SIZE=40
 
 # =============================================================================
 #  UTILITÁRIOS
@@ -234,14 +242,14 @@ best_proxy() {
     [[ -z "$p" ]] && continue
     lat="$(test_proxy "$p" 2>/dev/null)" || continue
     working+=("$lat|$p")
-    if [[ ${#working[@]} -ge 3 ]]; then
+    if [[ ${#working[@]} -ge $POOL_SIZE ]]; then
       warn "Cache tem proxies funcionais!"
       break
     fi
   done < <(load_cache 2>/dev/null || echo "")
 
   # 2) Cache insuficiente — busca proxies novos (em lotes progressivos)
-  if [[ ${#working[@]} -lt 3 ]]; then
+  if [[ ${#working[@]} -lt $POOL_SIZE ]]; then
     local -a fresh=()
     while IFS= read -r p; do [[ -n "$p" ]] && fresh+=("$p"); done < <(fetch_proxies 2>/dev/null || echo "")
     [[ ${#fresh[@]} -eq 0 ]] && { err "Nenhum proxy encontrado nas fontes."; return 1; }
@@ -285,6 +293,72 @@ next_proxy() {
 }
 
 # =============================================================================
+#  VALIDAÇÃO DO OPENCODE PELO PROXY (envia "Olá")
+# =============================================================================
+discard_proxy() {
+  local url="$1" tmp lat cur
+  [[ -z "$url" ]] && return 1
+  mark_used "$url"
+
+  # Remove do WORKING_LIST
+  if [[ -f "$WORKING_LIST" ]]; then
+    tmp=$(mktemp)
+    while IFS='|' read -r lat cur; do
+      [[ -n "$cur" && "$cur" != "$url" ]] && echo "$lat|$cur" >> "$tmp"
+    done < "$WORKING_LIST"
+    mv "$tmp" "$WORKING_LIST"
+  fi
+
+  # Remove também do cache persistente
+  if [[ -f "$PROXY_CACHE" ]]; then
+    tmp=$(mktemp)
+    while IFS='|' read -r lat cur; do
+      [[ -n "$cur" && "$cur" != "$url" ]] && echo "$lat|$cur" >> "$tmp"
+    done < "$PROXY_CACHE"
+    mv "$tmp" "$PROXY_CACHE"
+  fi
+}
+
+test_opencode() {
+  local url="$1"
+  HTTP_PROXY="$url" HTTPS_PROXY="$url" \
+    NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" \
+    timeout "$OPENCODE_TEST_TIMEOUT" opencode run "$HELLO_MESSAGE" &>/dev/null
+}
+
+find_opencode_proxy() {
+  # Testa proxies até achar um pelo qual o OpenCode responda.
+  # Se a lista atual esgotar, busca mais proxies e continua — até o "Olá" ter resposta.
+  local proxy tries=0 round=0 start elapsed fast=0 hinted=false
+  while true; do
+    ((round++)) || true
+    proxy=$(next_proxy 2>/dev/null || best_proxy 2>/dev/null) || {
+      warn "Nenhum proxy funcional na rodada #$round. Buscando mais proxies... (Ctrl+C para cancelar)"
+      sleep 5
+      continue
+    }
+    ((tries++)) || true
+    start=$(date +%s)
+    if test_opencode "$proxy"; then
+      echo "$proxy"
+      return 0
+    fi
+    elapsed=$(( $(date +%s) - start ))
+    warn "OpenCode não respondeu em ${elapsed}s via $proxy — descartando (total: $tries)."
+    discard_proxy "$proxy"
+    if (( elapsed < 3 )); then
+      ((fast++)) || true
+      if ! $hinted && (( fast >= 8 )); then
+        hinted=true
+        warn "Muitas falhas rápidas seguidas — confira se o OpenCode está autenticado (opencode providers) e sem rate limit geral."
+      fi
+    else
+      fast=0
+    fi
+  done
+}
+
+# =============================================================================
 #  COMANDO: GO (principal)
 # =============================================================================
 cmd_go() {
@@ -300,12 +374,13 @@ cmd_go() {
   echo "  🚀 Modo Go: Proxy + OpenCode (plug-and-play)"
   echo
 
-  step 1 2 "Buscando proxy funcional..."
+  step 1 3 "Buscando proxy funcional..."
+  step 2 3 "Validando OpenCode pelo proxy (envia \"${HELLO_MESSAGE}\", timeout ${OPENCODE_TEST_TIMEOUT}s)..."
   local proxy
-  proxy=$(best_proxy 2>/dev/null) || { err "Nenhum proxy encontrado."; return 1; }
-  log "Proxy: $proxy"
+  proxy=$(find_opencode_proxy 2>/dev/null) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
+  log "Proxy OK: $proxy"
 
-  step 2 2 "Iniciando OpenCode..."
+  step 3 3 "Iniciando OpenCode..."
   echo
 
   $noglobal || apply_global "$proxy"
@@ -323,7 +398,7 @@ cmd_go() {
 
           warn "Proxy caiu! Buscando substituto..."
           local next
-          next=$(next_proxy 2>/dev/null || best_proxy 2>/dev/null) || { err "Sem proxies."; kill "${opencode_pid:-0}" 2>/dev/null; exit 1; }
+          next=$(find_opencode_proxy 2>/dev/null) || { err "Sem proxies."; kill "${opencode_pid:-0}" 2>/dev/null; exit 1; }
           [[ -z "$next" || "$next" == "$cur" ]] && { sleep 5; continue; }
 
           cur="$next"
@@ -354,7 +429,7 @@ cmd_go() {
       fi
       warn "Reiniciando (#$restarts) com novo proxy..."
       sleep "$AUTO_RESTART_DELAY"
-      proxy=$(next_proxy 2>/dev/null || best_proxy 2>/dev/null) || { err "Sem proxies."; break; }
+      proxy=$(find_opencode_proxy 2>/dev/null) || { err "Sem proxies."; break; }
       $noglobal || apply_global "$proxy"
       continue
     fi
@@ -373,11 +448,11 @@ cmd_go() {
 # =============================================================================
 cmd_proxy() {
   banner
-  echo "  🌐 Buscando proxy funcional..."
+  echo "  🌐 Buscando proxy funcional e validando com OpenCode..."
   echo
 
   local proxy
-  proxy=$(best_proxy 2>/dev/null) || { err "Nenhum proxy encontrado."; return 1; }
+  proxy=$(find_opencode_proxy 2>/dev/null) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
 
   echo
   log "Proxy: $proxy"
@@ -458,8 +533,14 @@ cmd_list() {
 }
 
 cmd_setup() {
-  local install_mode=false
-  [[ "${1:-}" == "--install" ]] && install_mode=true
+  local install_mode=false skip_opencode=false
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --install) install_mode=true ;;
+      --no-opencode) skip_opencode=true ;;
+    esac
+  done
 
   banner
   if $install_mode; then
@@ -470,9 +551,9 @@ cmd_setup() {
   fi
   echo
 
-  # Dependências
+  # Dependências (opencode não tem pacote apt — tratado à parte)
   local deps=(curl nmcli ip opencode sudo systemctl)
-  local pkgs=("curl" "network-manager" "iproute2" "opencode" "sudo" "systemd")
+  local pkgs=("curl" "network-manager" "iproute2" "" "sudo" "systemd")
   local labels=("curl" "NetworkManager" "iproute2" "OpenCode" "sudo" "systemd")
   local needs_install=()
   local i
@@ -482,7 +563,7 @@ cmd_setup() {
       log "${labels[$i]} disponível"
     else
       warn "${labels[$i]} não encontrado"
-      needs_install+=("${pkgs[$i]}")
+      [[ -n "${pkgs[$i]}" ]] && needs_install+=("${pkgs[$i]}")
     fi
   done
 
@@ -496,6 +577,31 @@ cmd_setup() {
       }
     else
       warn "Apenas apt-get suportado. Instale manualmente: ${needs_install[*]}"
+    fi
+  fi
+
+  # OpenCode não é pacote apt — pergunta se instala (ou pula com --no-opencode)
+  if $install_mode && ! has opencode; then
+    echo
+    if ! $skip_opencode && read -r -p "  Instalar OpenCode agora? [s/N] " resp; then
+      case "${resp,,}" in
+        s|sim|y|yes)
+          warn "Baixando via instalador oficial..."
+          local install_cmd='curl -fsSL https://opencode.ai/install | bash'
+          if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+            sudo -u "$SUDO_USER" bash -c "$install_cmd" 2>&1 || err "Falha ao instalar OpenCode."
+          else
+            bash -c "$install_cmd" 2>&1 || err "Falha ao instalar OpenCode."
+          fi
+          ;;
+        *)
+          warn "Pulando instalação do OpenCode. Instale depois com:"
+          warn "  curl -fsSL https://opencode.ai/install | bash"
+          ;;
+      esac
+    else
+      warn "OpenCode não instalado. Instale depois com:"
+      warn "  curl -fsSL https://opencode.ai/install | bash"
     fi
   fi
 
@@ -543,6 +649,12 @@ EOF
       log "Proxy global configurado no .bashrc"
     fi
 
+    # Se rodou via sudo, arquivos criados pertencem ao usuário real
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+      chown -R "$SUDO_USER" "$HOME/.local/bin" "$CACHE_DIR" "$CONFIG_DIR" 2>/dev/null || true
+      log "Arquivos transferidos para $SUDO_USER"
+    fi
+
     echo
     log "Instalação concluída!"
     warn "Reinicie o terminal ou execute: source ~/.bashrc"
@@ -569,9 +681,9 @@ cmd_help() {
   Uso: ipswap <comando>
 
   Plug-and-Play:
-    (sem args)  🚀  Ativa proxy → abre OpenCode → limpa ao sair
+    (sem args)  🚀  Ativa proxy → valida com OpenCode → abre → limpa ao sair
     go          🚀  (o mesmo que acima)
-    proxy  (p)  🌐  Ativa proxy globalmente (fica até usar unset)
+    proxy  (p)  🌐  Valida com OpenCode e ativa proxy globalmente (fica até usar unset)
 
   Gerenciar proxy global:
     set   <url> 🔧  Definir proxy manual
@@ -588,6 +700,9 @@ cmd_help() {
   Flags do comando go:
     --no-watchdog  Desativa auto-restart em caso de queda
     --no-global    Não ativa proxy globalmente
+
+  Flags do comando install:
+    --no-opencode  Pula instalação/prompt do OpenCode
 
   Exemplos:
     ipswap                    # Plug-and-play: proxy + opencode
