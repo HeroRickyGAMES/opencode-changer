@@ -80,7 +80,7 @@ ipswap
 
 ## 🆕 Novidades da v2
 
-| Funcionalidade | v1 (Go) | v2 (shell) |
+| Funcionalidade | Antes | Agora |
 |----------------|---------|------------|
 | Watchdog automático | ❌ | ✅ Testa proxy a cada 25s, troca se cair |
 | Proxy global entre terminais | ❌ | ✅ `.bashrc` + `systemctl --user` |
@@ -100,8 +100,6 @@ ipswap
 ```bash
 ipswap
 ```
-
-Backup do v1 em `~/.local/bin/ipswap-v1.bak`.
 
 ### Em outro PC novo
 
@@ -144,11 +142,8 @@ O comando `ipswap install` faz tudo automaticamente:
 
 ```
 opencode-changer/
-├── ipswap.sh          # Script v2 (shell, ~30KB)
+├── ipswap.sh          # Script principal (shell)
 ├── ipswap             # Link/cópia em ~/.local/bin/
-├── main.go / cmd/     # 🗑️ Código Go da v1 (mantido p/ referência)
-├── proxy/ tor/ vpn/   # 🗑️ Pacotes Go da v1
-├── algo               # 🗑️ Binário compilado da v1
 └── README.md
 ```
 

@@ -18,6 +18,7 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ipswap"
 PROXY_CACHE="$CACHE_DIR/proxies.txt"
 WORKING_LIST="$CACHE_DIR/working.txt"
 PROXY_ENV_FILE="$CONFIG_DIR/proxy.env"
+USED_FILE="$CACHE_DIR/used.txt"
 mkdir -p "$CACHE_DIR" "$CONFIG_DIR"
 
 # ---- Config ----
@@ -75,6 +76,9 @@ EOF
   export HTTPS_PROXY="$url"
   export NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
+  # Atualiza o ambiente da sessão atual (equivale a rodar: source ~/.bashrc)
+  source "$HOME/.bashrc" 2>/dev/null || true
+
   # systemd --user
   has systemctl && systemctl --user daemon-reload &>/dev/null 2>&1 &&
     systemctl --user set-environment HTTP_PROXY="$url" HTTPS_PROXY="$url" NO_PROXY="localhost,127.0.0.1,::1" 2>/dev/null || true
@@ -95,6 +99,10 @@ EOF
 unset_global() {
   rm -f "$PROXY_ENV_FILE"
   unset HTTP_PROXY HTTPS_PROXY NO_PROXY
+
+  # Recarrega o ambiente (proxy.env não existe mais → limpa tudo)
+  source "$HOME/.bashrc" 2>/dev/null || true
+
   has systemctl && systemctl --user daemon-reload &>/dev/null 2>&1 &&
     systemctl --user unset-environment HTTP_PROXY HTTPS_PROXY NO_PROXY 2>/dev/null || true
 }
@@ -196,6 +204,25 @@ load_cache() {
 }
 
 # =============================================================================
+#  ROTAÇÃO ENTRE EXECUÇÕES
+# =============================================================================
+mark_used() {
+  local url="$1"
+  [[ -z "$url" ]] && return 1
+  grep -qxF "$url" "$USED_FILE" 2>/dev/null || echo "$url" >> "$USED_FILE"
+}
+
+unused_lines() {
+  local used line url
+  used="$(cat "$USED_FILE" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    url="${line#*|}"
+    grep -qxF "$url" <<<"$used" 2>/dev/null && continue
+    echo "$line"
+  done < "$WORKING_LIST"
+}
+
+# =============================================================================
 #  BUSCAR MELHOR PROXY
 # =============================================================================
 best_proxy() {
@@ -233,18 +260,28 @@ best_proxy() {
   # Ordena por latência
   printf "%s\n" "${working[@]}" | sort -t'|' -k1 -n > "$WORKING_LIST"
 
+  # Rotação: pega o melhor proxy ainda não usado nesta rodada
   local best
-  best=$(head -1 "$WORKING_LIST" | cut -d'|' -f2)
+  best=$(unused_lines | head -1)
+  if [[ -z "$best" ]]; then
+    rm -f "$USED_FILE"
+    warn "Todos os proxies já foram usados. Reiniciando ciclo."
+    best=$(head -1 "$WORKING_LIST")
+  fi
+  best=$(echo "$best" | cut -d'|' -f2)
+  mark_used "$best"
   echo "$best"
 }
 
 next_proxy() {
   [[ -s "$WORKING_LIST" ]] || return 1
-  # Pula o primeiro (já usado) e pega um aleatório
+  # Pega um aleatório entre os ainda não usados
   local line
-  line=$(tail -n +2 "$WORKING_LIST" 2>/dev/null | shuf -n 1)
+  line=$(unused_lines | shuf -n 1)
   [[ -z "$line" ]] && return 1
-  echo "$line" | cut -d'|' -f2
+  line=$(echo "$line" | cut -d'|' -f2)
+  mark_used "$line"
+  echo "$line"
 }
 
 # =============================================================================
@@ -364,6 +401,7 @@ cmd_set() {
   [[ -z "$url" ]] && { err "Uso: ipswap set http://ip:porta"; return 1; }
   banner
   apply_global "$url"
+  mark_used "$url"
   log "Proxy manual: $url"
   local ip
   ip=$(HTTP_PROXY="$url" HTTPS_PROXY="$url" curl -s --max-time 5 --noproxy '*' "https://api.ipify.org?format=text" 2>/dev/null || echo "?")
@@ -406,7 +444,11 @@ cmd_list() {
       ((i++)) || true
       lat="${line%%|*}"
       url="${line#*|}"
-      printf "  %2d. ${G}%s${N}  (${C}%sms${N})\n" "$i" "$url" "$lat"
+      if grep -qxF "$url" "$USED_FILE" 2>/dev/null; then
+        printf "  %2d. ${G}%s${N}  (${C}%sms${N}) ${Y}(já usado)${N}\n" "$i" "$url" "$lat"
+      else
+        printf "  %2d. ${G}%s${N}  (${C}%sms${N})\n" "$i" "$url" "$lat"
+      fi
       (( i >= 20 )) && { warn "Mostrando 20 de $n"; break; }
     done < "$WORKING_LIST"
   else
