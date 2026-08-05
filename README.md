@@ -68,7 +68,7 @@ Para remover: `ipswap unset`
 ```
 ipswap
 ├── Busca proxy do cache (se tiver, testa direto)
-├── Cache vazio → busca de 10 fontes GitHub (200 proxies)
+├── Cache vazio → busca de 10 fontes GitHub + spys.one BR (200 proxies)
 ├── Testa contra opencode.ai (máx 80 concorrentes)
 ├── Para ao encontrar 40 proxies funcionais
 ├── Ordena por latência
@@ -97,8 +97,20 @@ ipswap
 | Cache persistente (5min) | ⚠️ 2min | ✅ `~/.cache/ipswap/` |
 | Proxy pool | ❌ | ✅ Mantém top 10 funcionais |
 | Auto-restart se proxy cair | ❌ | ✅ Até 8 restarts |
-| Fontes de proxy | 6 | 10 |
+| Fontes de proxy | 6 | 10 + spys.one BR |
 | Teste progressivo | ❌ | ✅ Para ao achar 10 proxies (mais rápido) |
+
+---
+
+## 🌐 Fonte extra: spys.one (BR)
+
+Além das 10 fontes GitHub, o ipswap inclui a lista **brasileira** do
+[spys.one/free-proxy-list/BR](https://spys.one/free-proxy-list/BR/) em **todo o check**:
+
+- Busca até 500 proxies BR (HTTP) com as portas **ofuscadas em XOR no JS** — decodificadas
+  automaticamente pelo próprio script (sem depender de Node/Python)
+- Se o site limitar a resposta, usa as ~30 primeiras da página
+- Entra no mesmo pool testado contra `opencode.ai` e validado com o "Olá"
 
 ---
 

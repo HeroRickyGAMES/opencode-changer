@@ -7,7 +7,7 @@
 set -eEuo pipefail
 trap 'cleanup; echo >&2; echo "  ✗ Erro inesperado. Execute: ipswap setup" >&2' ERR
 
-VERSION="2.2"
+VERSION="2.3"
 
 # Se executado via sudo, usa o home do usuário real (não /root)
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
@@ -131,6 +131,71 @@ PROXY_SOURCES=(
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"
 )
 
+# spys.one — proxys BR com portas ofuscadas via XOR no JS (precisa decoder próprio)
+SPYS_URL="https://spys.one/free-proxy-list/BR/"
+
+fetch_spys() {
+  # Erros aqui não devem disparar o trap global (curl/site podem falhar parcialmente)
+  set +e
+  local html packed array chars i n ch
+  html=$(curl -sL --max-time 12 --noproxy '*' \
+    -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" \
+    -d "xx00=&xpp=5&xf1=0&xf2=0&xf4=0&xf5=1&xf3=0" \
+    "$SPYS_URL" 2>/dev/null)
+  if [[ -z "$html" || "$html" != *"eval(function"* ]]; then set -e; return 1; fi
+
+  # Extrai o código empacotado e o array do ofuscador
+  packed=$(printf '%s' "$html" | sed -n "s/.*}('\([^']*\)',60,60,'.*/\1/p")
+  array=$(printf '%s' "$html" | sed -n "s/.*,60,60,'\(.*\)'\.split.*/\1/p")
+  if [[ -z "$packed" || -z "$array" ]]; then set -e; return 1; fi
+
+  IFS='^' read -ra arr <<< "$array"
+  chars="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  declare -A s
+  n=$((${#arr[@]} - 1))
+  for ((i=n; i>=0; i--)); do
+    ch="${chars:$i:1}"
+    [[ -n "${arr[$i]}" ]] && s[$ch]="${arr[$i]}"
+  done
+
+  # Avalia os assigns sequenciais p/ montar nome→valor (os pares XOR viram dígito)
+  declare -A env
+  IFS=';' read -ra assigns <<< "$packed"
+  local a name rhs t1 t2
+  for a in "${assigns[@]}"; do
+    [[ -z "$a" ]] && continue
+    name="${a%%=*}"; rhs="${a#*=}"
+    [[ -n "${s[$name]:-}" ]] && name="${s[$name]}"
+    if [[ "$rhs" == *^* ]]; then
+      t1="${rhs%%^*}"; t2="${rhs#*^}"
+      [[ -n "${s[$t1]:-}" ]] && t1="${s[$t1]}"
+      [[ -n "${s[$t2]:-}" ]] && t2="${s[$t2]}"
+      [[ "$t1" =~ ^[0-9]+$ ]] || t1="${env[$t1]}"
+      [[ "$t2" =~ ^[0-9]+$ ]] || t2="${env[$t2]}"
+      env[$name]=$(( t1 ^ t2 ))
+    else
+      [[ -n "${s[$rhs]:-}" ]] && rhs="${s[$rhs]}"
+      [[ "$rhs" =~ ^[0-9]+$ ]] || rhs="${env[$rhs]}"
+      env[$name]=$rhs
+    fi
+  done
+
+  # Cada linha <tr> tem: IP + document.write com o port em pares (A^B)=dígito
+  local row ip script pair port
+  printf '%s' "$html" | sed 's/<\/tr>/<\/tr>\n/g' | while IFS= read -r row; do
+    [[ "$row" == *onmouseover* ]] || continue
+    ip=$(printf '%s' "$row" | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -1)
+    script=$(printf '%s' "$row" | sed -n 's/.*<script>\([^<]*\)<\/script>.*/\1/p')
+    [[ -n "$ip" && -n "$script" ]] || continue
+    port=""
+    while IFS= read -r pair; do
+      port+=$(( ${env[${pair%%^*}]} ^ ${env[${pair#*^}]} ))
+    done < <(printf '%s' "$script" | grep -oE '[A-Za-z][A-Za-z0-9]*\^[A-Za-z][A-Za-z0-9]*')
+    [[ -n "$port" ]] && echo "$ip:$port"
+  done
+  set -e
+}
+
 fetch_proxies() {
   local -a all=()
   for src in "${PROXY_SOURCES[@]}"; do
@@ -144,8 +209,17 @@ fetch_proxies() {
       fi
     done < <(curl -sL --max-time 8 --noproxy '*' "$src" 2>/dev/null || true)
   done
+
+  # spys.one (BR) — entra em todo o check junto com as fontes GitHub
+  while IFS= read -r line; do
+    line="${line//[[:space:]]/}"
+    [[ -z "$line" ]] && continue
+    all+=("http://$line")
+  done < <(fetch_spys 2>/dev/null || true)
+
   [[ ${#all[@]} -eq 0 ]] && return 1
-  printf "%s\n" "${all[@]}" | shuf | head -n "$MAX_PROXIES"
+  # head fecha o pipe cedo → shuf morre com SIGPIPE (141) sob pipefail; ignora
+  { printf "%s\n" "${all[@]}" | shuf | head -n "$MAX_PROXIES"; } || true
 }
 
 # =============================================================================
