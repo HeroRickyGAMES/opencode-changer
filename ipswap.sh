@@ -544,7 +544,7 @@ cmd_proxy() {
   echo
 
   local proxy
-  proxy=$(find_opencode_proxy 2>/dev/null) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
+  proxy=$(find_opencode_proxy) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
 
   echo
   log "Proxy: $proxy"
