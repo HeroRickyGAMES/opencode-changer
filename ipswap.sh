@@ -7,7 +7,7 @@
 set -eEuo pipefail
 trap 'cleanup; echo >&2; echo "  ✗ Erro inesperado. Execute: ipswap setup" >&2' ERR
 
-VERSION="2.3"
+VERSION="2.4"
 
 # Se executado via sudo, usa o home do usuário real (não /root)
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
@@ -196,71 +196,86 @@ fetch_spys() {
   set -e
 }
 
+fetch_one() {
+  # Baixa UMA fonte (GitHub ou spys.one). Erros não matam o worker.
+  local src="$1"
+  if [[ "$src" == "$SPYS_URL" ]]; then
+    fetch_spys 2>/dev/null || true
+  else
+    curl -sL --max-time 8 --noproxy '*' "$src" 2>/dev/null || true
+  fi
+}
+
 fetch_proxies() {
   local -a all=()
-  for src in "${PROXY_SOURCES[@]}"; do
-    while IFS= read -r line; do
-      line="${line//[[:space:]]/}"
-      [[ -z "$line" || "$line" == "#"* ]] && continue
-      if [[ "$line" =~ ^https?:// ]]; then
-        all+=("$line")
-      elif [[ "$line" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]]; then
-        all+=("http://$line")
-      fi
-    done < <(curl -sL --max-time 8 --noproxy '*' "$src" 2>/dev/null || true)
+  local jobs src line
+  jobs=$(mktemp)
+
+  for src in "${PROXY_SOURCES[@]}" "$SPYS_URL"; do
+    printf '%s\n' "$src" >> "$jobs"
   done
 
-  # spys.one (BR) — entra em todo o check junto com as fontes GitHub
+  # Baixa todas as fontes em paralelo (antes: sequencial, ~100s parado)
+  export SPYS_URL
+  export -f fetch_one fetch_spys
+
   while IFS= read -r line; do
     line="${line//[[:space:]]/}"
-    [[ -z "$line" ]] && continue
-    all+=("http://$line")
-  done < <(fetch_spys 2>/dev/null || true)
+    [[ -z "$line" || "$line" == "#"* ]] && continue
+    if [[ "$line" =~ ^https?:// ]]; then
+      all+=("$line")
+    elif [[ "$line" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]]; then
+      all+=("http://$line")
+    fi
+  done < <(xargs -a "$jobs" -P 11 -n1 -I{} bash -c 'fetch_one "$1"' _ {} | sort -u | shuf)
 
+  rm -f "$jobs"
   [[ ${#all[@]} -eq 0 ]] && return 1
-  # head fecha o pipe cedo → shuf morre com SIGPIPE (141) sob pipefail; ignora
-  { printf "%s\n" "${all[@]}" | shuf | head -n "$MAX_PROXIES"; } || true
+
+  # Amostra aleatória de até MAX_PROXIES (sem head → sem SIGPIPE)
+  if [[ ${#all[@]} -gt "$MAX_PROXIES" ]]; then
+    all=("${all[@]:0:$MAX_PROXIES}")
+  fi
+  printf "%s\n" "${all[@]}"
 }
 
 # =============================================================================
 #  TESTE DE PROXY
 # =============================================================================
 test_proxy() {
-  local url="$1"
-  local start end elapsed_ms code body
+  # Valida o proxy DE VERDADE: conecta em opencode.ai ATRAVÉS do proxy.
+  # (antes usava --noproxy '*', que anula o --proxy e testava a conexão direta)
+  local url="$1" tmp code t0 t1 ms
 
-  start=$(date +%s%N)
-  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$TEST_TIMEOUT" \
-    --noproxy '*' --proxy "$url" "https://opencode.ai" 2>/dev/null || echo "000")
-  end=$(date +%s%N)
-  elapsed_ms=$(( (end - start) / 1000000 ))
+  tmp=$(mktemp)
+  t0=$(date +%s%N)
+  code=$(curl -s -o "$tmp" -w "%{http_code}" --max-time "$TEST_TIMEOUT" \
+    --proxy "$url" "https://opencode.ai" 2>/dev/null || echo "000")
+  t1=$(date +%s%N)
+  ms=$(( (t1 - t0) / 1000000 ))
 
-  [[ "$code" == "000" ]] && return 1
-  (( elapsed_ms > TEST_TIMEOUT * 1000 )) && return 1
+  # "000" = falhou; body vazio = proxy respondeu mas não entregou a página
+  if [[ "$code" != "200" || ! -s "$tmp" ]]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
 
-  # Verifica se retorna conteúdo válido
-  body=$(curl -s --max-time 3 --noproxy '*' --proxy "$url" "https://opencode.ai" 2>/dev/null || true)
-  [[ -z "$body" ]] && return 1
-
-  echo "$elapsed_ms"
+  echo "$ms"
 }
 
 test_proxies_batch() {
+  # Testa todos os proxies EM PARALELO, mostrando cada um que está sendo testado.
+  # (antes era sequencial: até ~26min parado e sem feedback)
   local -a proxies=("$@")
   local total=${#proxies[@]}
-  local count=0 found=0
-  local p lat
+  [[ "$total" -eq 0 ]] && return 0
 
-  warn "Testando proxies contra opencode.ai..."
-  for p in "${proxies[@]}"; do
-    ((count++)) || true
-    lat="$(test_proxy "$p" 2>/dev/null)" || continue
-    echo "$lat|$p"
-    ((found++)) || true
-    # Já temos suficientes? stop early
-    (( found >= MIN_WORKING )) && { warn "Encontrados $found proxies (parei em $count de $total)"; return 0; }
-  done
-  warn "Testados $count proxies, $found funcionando"
+  export TEST_TIMEOUT
+  export -f test_proxy
+  printf "%s\n" "${proxies[@]}" \
+    | xargs -P "$BATCH_SIZE" -n1 bash -c \
+        'echo "    Testando $1..." >&2; r=$(test_proxy "$1" 2>/dev/null); [[ -n "$r" ]] && printf "%s|%s\n" "$r" "$1"; exit 0' _
 }
 
 # =============================================================================
@@ -309,38 +324,40 @@ unused_lines() {
 # =============================================================================
 best_proxy() {
   local -a working=()
-  local p lat line
+  local p line url now
 
   # 1) Tenta cache primeiro (já testados, devem funcionar)
-  while IFS= read -r p; do
-    [[ -z "$p" ]] && continue
-    lat="$(test_proxy "$p" 2>/dev/null)" || continue
-    working+=("$lat|$p")
+  local -a cached=()
+  while IFS= read -r p; do [[ -n "$p" ]] && cached+=("$p"); done < <(load_cache 2>/dev/null || echo "")
+  if [[ ${#cached[@]} -gt 0 ]]; then
+    warn "Revalidando ${#cached[@]} proxies do cache (paralelo)..."
+    while IFS= read -r line; do [[ -n "$line" ]] && working+=("$line"); done < <(test_proxies_batch "${cached[@]}" || true)
     if [[ ${#working[@]} -ge $POOL_SIZE ]]; then
       warn "Cache tem proxies funcionais!"
-      break
     fi
-  done < <(load_cache 2>/dev/null || echo "")
+  fi
 
-  # 2) Cache insuficiente — busca proxies novos (em lotes progressivos)
+  # 2) Cache insuficiente — busca proxies novos
   if [[ ${#working[@]} -lt $POOL_SIZE ]]; then
     local -a fresh=()
+    warn "Baixando listas de proxies (${#PROXY_SOURCES[@]} fontes + spys.one em paralelo)..."
     while IFS= read -r p; do [[ -n "$p" ]] && fresh+=("$p"); done < <(fetch_proxies 2>/dev/null || echo "")
     [[ ${#fresh[@]} -eq 0 ]] && { err "Nenhum proxy encontrado nas fontes."; return 1; }
-
-    save_cache "${fresh[@]}"
-
-    # Testa em lote, para no MIN_WORKING
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      working+=("$line")
-    done < <(test_proxies_batch "${fresh[@]}" 2>/dev/null || true)
+    warn "Obtidos ${#fresh[@]} proxies. Testando contra opencode.ai (${BATCH_SIZE} em paralelo)..."
+    while IFS= read -r line; do [[ -n "$line" ]] && working+=("$line"); done < <(test_proxies_batch "${fresh[@]}" || true)
   fi
 
   [[ ${#working[@]} -eq 0 ]] && { err "Nenhum proxy funcionando."; return 1; }
 
   # Ordena por latência
   printf "%s\n" "${working[@]}" | sort -t'|' -k1 -n > "$WORKING_LIST"
+
+  # Persiste apenas os proxies VALIDADOS (não salva lista crua no cache)
+  now=$(date +%s)
+  > "$PROXY_CACHE"
+  while IFS='|' read -r _lat url; do
+    [[ -n "$url" ]] && echo "$now|$url" >> "$PROXY_CACHE"
+  done < "$WORKING_LIST"
 
   # Rotação: pega o melhor proxy ainda não usado nesta rodada
   local best
@@ -406,13 +423,14 @@ find_opencode_proxy() {
   local proxy tries=0 round=0 start elapsed fast=0 hinted=false
   while true; do
     ((round++)) || true
-    proxy=$(next_proxy 2>/dev/null || best_proxy 2>/dev/null) || {
+    proxy=$(next_proxy || best_proxy) || {
       warn "Nenhum proxy funcional na rodada #$round. Buscando mais proxies... (Ctrl+C para cancelar)"
       sleep 5
       continue
     }
     ((tries++)) || true
     start=$(date +%s)
+    warn "[tentativa $tries] Validando OpenCode via $proxy (timeout ${OPENCODE_TEST_TIMEOUT}s)..."
     if test_opencode "$proxy"; then
       echo "$proxy"
       return 0
@@ -451,7 +469,7 @@ cmd_go() {
   step 1 3 "Buscando proxy funcional..."
   step 2 3 "Validando OpenCode pelo proxy (envia \"${HELLO_MESSAGE}\", timeout ${OPENCODE_TEST_TIMEOUT}s)..."
   local proxy
-  proxy=$(find_opencode_proxy 2>/dev/null) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
+  proxy=$(find_opencode_proxy) || { err "Nenhum proxy respondeu ao OpenCode."; return 1; }
   log "Proxy OK: $proxy"
 
   step 3 3 "Iniciando OpenCode..."
@@ -472,7 +490,7 @@ cmd_go() {
 
           warn "Proxy caiu! Buscando substituto..."
           local next
-          next=$(find_opencode_proxy 2>/dev/null) || { err "Sem proxies."; kill "${opencode_pid:-0}" 2>/dev/null; exit 1; }
+          next=$(find_opencode_proxy) || { err "Sem proxies."; kill "${opencode_pid:-0}" 2>/dev/null; exit 1; }
           [[ -z "$next" || "$next" == "$cur" ]] && { sleep 5; continue; }
 
           cur="$next"
@@ -503,7 +521,7 @@ cmd_go() {
       fi
       warn "Reiniciando (#$restarts) com novo proxy..."
       sleep "$AUTO_RESTART_DELAY"
-      proxy=$(find_opencode_proxy 2>/dev/null) || { err "Sem proxies."; break; }
+      proxy=$(find_opencode_proxy) || { err "Sem proxies."; break; }
       $noglobal || apply_global "$proxy"
       continue
     fi
