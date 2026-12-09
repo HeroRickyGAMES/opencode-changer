@@ -1,180 +1,128 @@
-# 🔄 ipswap v2
+# ⚡ opencode-charger2.0
 
-**Bypass rate limits do OpenCode trocando IP automaticamente.**
+**Bypass rate limits do OpenCode trocando VPN automaticamente.**
 
-Ferramenta **plug-and-play**: ativa o proxy, abre o OpenCode, e **limpa tudo ao sair**. Proxy global entre terminais com watchdog automático.
+Ferramenta **plug-and-play**: ativa VPN do VPNBOOK, abre o OpenCode, valida com "Olá", e **limpa tudo ao sair**. Rotação automática de VPN com watchdog.
 
 ---
 
 ## 🚀 Plug-and-Play
 
 ```bash
-ipswap
+./ligar_opencode_charger
 ```
 
 Isso já faz tudo:
-1. Busca proxy funcional contra opencode.ai (cache persiste 5min)
-2. **Valida o proxy enviando um "Olá" ao OpenCode** (`timeout` de 10s)
-3. Se o OpenCode não responder, **descarta o proxy e tenta o próximo**
-4. **Se nenhum responder, busca mais proxies e continua tentando** até conseguir o "Olá" (não desiste)
-5. **Ativa proxy globalmente** (`.bashrc` + `systemctl --user`)
-6. Abre o OpenCode
-7. **Watchdog em background** testa o proxy a cada 25s
-8. Se o proxy cair, troca automaticamente e reinicia o OpenCode
-9. **Ao sair, remove o proxy global** — zero sujeira
+1. **Lê próxima VPN não queimada** do pool configurado
+2. **Conecta via OpenVPN** (precisa sudo)
+3. **Valida conexão** - testa IP e rota tun0
+4. **Envia "Olá" ao OpenCode** via VPN (timeout 15s) — prova que a VPN funciona
+5. **Se não responder** → marca VPN como queimada e tenta a próxima
+6. **Inicia OpenCode** com a VPN ativa
+7. **Watchdog em background** testa VPN a cada 30s
+8. **Se VPN cair** → troca automaticamente para próxima e reinicia OpenCode
+9. **Ao sair (Ctrl+C)** → desconecta VPN, mata OpenCode, limpa tudo — zero sujeira
 
 ---
 
 ## 📋 Comandos
 
-| Comando | Atalho | Descrição |
-|---------|--------|-----------|
-| `ipswap` | — | 🚀 **Plug-and-play**: proxy → OpenCode → limpa ao sair |
-| `ipswap go` | `g` | 🚀 Mesmo que `ipswap` (com suporte a `--no-watchdog` e `--no-global`) |
-| `ipswap proxy` | `p` | 🌐 Ativar proxy globalmente (fica ativo) |
-| `ipswap set <url>` | — | 🔧 Definir proxy manual |
-| `ipswap unset` | — | 🔧 Remover proxy global |
-| `ipswap ip` | `i` | 🌍 Mostrar IP (com e sem proxy) |
-| `ipswap list` | `l` | 📋 Listar proxies em cache |
-| `ipswap setup` | `s` | ⚙️ Diagnóstico completo |
-| `ipswap install` | — | 🚀 **Configurar num PC novo** (instala deps, PATH, .bashrc; suporta `--no-opencode`) |
-| `ipswap configure` | — | 🚀 Mesmo que install |
-| `ipswap help` | — | 📖 Ajuda |
-| `ipswap version` | — | 📦 Versão |
-
-Flags do `ipswap go`:
-- `--no-watchdog` — desativa auto-restart
-- `--no-global` — não ativa proxy globalmente
+| Comando | Descrição |
+|---------|-----------|
+| `./ligar_opencode_charger` | 🚀 **Principal**: VPN + OpenCode + Watchdog + Auto-rotação |
+| `./ligar_opencode_charger vpn` | 🌐 Apenas conecta VPN (sem OpenCode, mantém ativa) |
+| `./ligar_opencode_charger ip` | 🌍 Mostra IP (com e sem VPN) |
+| `./ligar_opencode_charger list` | 📋 Lista VPNs disponíveis e status (queimada/usada/disponível) |
+| `./ligar_opencode_charger reset` | 🔄 Reseta VPNs usadas e queimadas (nova sessão limpa) |
+| `./ligar_opencode_charger status` | 📊 Status atual: VPN, OpenCode, Watchdog |
+| `./ligar_opencode_charger setup` | ⚙️ Diagnóstico completo + instruções de configuração |
+| `./ligar_opencode_charger help` | 📖 Ajuda |
+| `./ligar_opencode_charger version` | 📦 Versão |
 
 ---
 
-## 🔧 Proxy Global entre Terminais
+## 🔧 Configuração do Pool de VPNs (VPNBOOK)
 
-Quando você ativa o proxy (via `ipswap`, `ipswap proxy` ou `ipswap set`):
+### 1. Baixe as configurações OpenVPN do VPNBOOK
 
-1. **`~/.config/ipswap/proxy.env`** é criado com as variáveis
-2. **`~/.bashrc`** é configurado para source o arquivo automaticamente
-3. **`systemctl --user set-environment`** propaga para serviços systemd do usuário
-4. **Novos terminais** já pegam o proxy automaticamente
+Acesse: **https://www.vpnbook.com/freevpn**
 
-Para remover: `ipswap unset`
+Baixe os arquivos `.ovpn` (OpenVPN). O VPNBOOK oferece vários servidores:
+- Euro1, Euro2, US1, US2, CA1, etc.
 
-> No modo `go` (padrão), o proxy é **ativado ao iniciar e removido ao sair** — plug-and-play.
-
----
-
-## 🧠 Fluxo completo
-
-```
-ipswap
-├── Busca proxy do cache (se tiver, testa direto)
-├── Cache vazio → busca de 10 fontes GitHub + spys.one BR (200 proxies)
-├── Testa contra opencode.ai (máx 80 concorrentes)
-├── Para ao encontrar 40 proxies funcionais
-├── Ordena por latência
-├── Envia "Olá" ao OpenCode via proxy (timeout 10s)
-├── [não responde] → descarta proxy e tenta o próximo
-├── [lista esgotou] → busca mais proxies e continua (loop até dar OK)
-├── Ativa proxy global (+ .bashrc + systemd)
-├── Inicia watchdog (testa a cada 25s)
-├── Abre OpenCode 🚀
-├── [se proxy cair] → watchdog valida e troca proxy + reinicia
-└── [ao sair] → limpa proxy global
-```
-
----
-
-## 🆕 Novidades da v2
-
-| Funcionalidade | Antes | Agora |
-|----------------|---------|------------|
-| Validação "Olá" no OpenCode | ❌ | ✅ Envia mensagem antes de abrir; descarta proxy que não responde (10s) |
-| Busca infinita até o OK | ❌ | ✅ Se nenhum responder, busca mais proxies e continua tentando |
-| Validação no comando `proxy` | ❌ | ✅ `ipswap proxy` também valida com "Olá" antes de ativar |
-| Watchdog automático | ❌ | ✅ Testa proxy a cada 25s, troca se cair |
-| Proxy global entre terminais | ❌ | ✅ `.bashrc` + `systemctl --user` |
-| Auto-cleanup plug-and-play | ❌ | ✅ Remove proxy ao sair |
-| Cache persistente (5min) | ⚠️ 2min | ✅ `~/.cache/ipswap/` |
-| Proxy pool | ❌ | ✅ Mantém top 10 funcionais |
-| Auto-restart se proxy cair | ❌ | ✅ Até 8 restarts |
-| Fontes de proxy | 6 | 10 + spys.one BR |
-| Teste progressivo | ❌ | ✅ Para ao achar 10 proxies (mais rápido) |
-
----
-
-## 🌐 Fonte extra: spys.one (BR)
-
-Além das 10 fontes GitHub, o ipswap inclui a lista **brasileira** do
-[spys.one/free-proxy-list/BR](https://spys.one/free-proxy-list/BR/) em **todo o check**:
-
-- Busca até 500 proxies BR (HTTP) com as portas **ofuscadas em XOR no JS** — decodificadas
-  automaticamente pelo próprio script (sem depender de Node/Python)
-- Se o site limitar a resposta, usa as ~30 primeiras da página
-- Entra no mesmo pool testado contra `opencode.ai` e validado com o "Olá"
-
----
-
-## 🔧 Instalação
-
-### No PC atual (já instalado)
+### 2. Coloque no diretório de configuração
 
 ```bash
-ipswap
+# O script cria automaticamente, mas você pode criar manualmente:
+mkdir -p ~/.config/opencode-charger/vpn-configs/
+
+# Copie seus arquivos .ovpn para lá:
+cp /path/to/VPNBook-*.ovpn ~/.config/opencode-charger/vpn-configs/
 ```
 
-### Em outro PC novo
+Ou use o comando `setup` que mostra o caminho exato:
 
 ```bash
-# 1️⃣ Baixar o script
-mkdir -p ~/.local/bin
-curl -sL https://raw.githubusercontent.com/heroricky/opencode-changer/main/ipswap.sh -o ~/.local/bin/ipswap
-chmod +x ~/.local/bin/ipswap
-
-# 2️⃣ Instalar dependências e configurar
-ipswap install
-
-# 3️⃣ Reiniciar o terminal (ou source ~/.bashrc)
-
-# 4️⃣ Pronto!
-ipswap
+./ligar_opencode_charger setup
 ```
 
-O comando `ipswap install` faz tudo automaticamente:
-- Instala dependências (curl, etc.) via apt
-- Pergunta se quer instalar o OpenCode (não é pacote apt) — ou use `--no-opencode` para pular
-- Instala o Tor como fallback (opcional)
-- Configura `~/.bashrc` para carregar proxy global
-- Adiciona `~/.local/bin` ao PATH se necessário
-- Testa se está tudo funcionando
+### 3. Configure sudo sem senha para openvpn (recomendado)
 
-> Se o OpenCode não estiver instalado, o `ipswap install` pergunta antes de baixar
-> (`curl -fsSL https://opencode.ai/install | bash`). Para pular a pergunta:
-> `ipswap install --no-opencode`.
+O OpenVPN precisa de root para criar a interface tun0:
+
+```bash
+echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn" | sudo tee /etc/sudoers.d/opencode-charger
+```
+
+> Sem isso, o script vai pedir senha sudo a cada conexão VPN.
 
 ---
 
-## 🚀 Instalar o OpenCode
+## 🧠 Fluxo Completo
 
-O OpenCode é o programa que o ipswap protege contra rate limits. Ele **não é pacote apt** — instale de uma destas formas:
-
-```bash
-# Instalador oficial (Linux/macOS/Windows)
-curl -fsSL https://opencode.ai/install | bash
-
-# Ou via npm (se preferir)
-npm install -g opencode-ai
+```
+./ligar_opencode_charger
+├── Reset de VPNs usadas nesta sessão
+├── Loop principal:
+│   ├── Pega próxima VPN (não queimada, não usada)
+│   ├── Conecta OpenVPN (sudo, daemon, tun0)
+│   ├── Testa IP via API (ipify.org)
+│   ├── Envia "Olá" ao OpenCode (timeout 15s)
+│   │   ├── [Respondeu] → ✅ VPN válida!
+│   │   └── [Não respondeu] → 🔴 Marca queimada → próxima VPN
+│   ├── Inicia OpenCode
+│   ├── Watchdog (30s):
+│   │   ├── Verifica tun0 ativo
+│   │   ├── Verifica OpenCode vivo
+│   │   └── [Se caiu] → Próxima VPN + restart OpenCode (máx 5x)
+│   └── [Ctrl+C] → Cleanup total
+└── Fim
 ```
 
-### Pular o OpenCode no install
+---
 
-Se você já tem o OpenCode instalado, ou quer instalar depois:
+## 📁 Estrutura de Arquivos
 
-```bash
-ipswap install --no-opencode
 ```
+~/.config/opencode-charger/
+├── vpn-configs/          # SUAS VPNs .ovpn (configure aqui)
+│   ├── VPNBook-Euro1.ovpn
+│   ├── VPNBook-US1.ovpn
+│   └── ...
 
-O ipswap também **pergunta antes de baixar** o OpenCode quando ele não está
-instalado — responder `n` (ou dar Enter) pula a instalação.
+~/.cache/opencode-charger/
+├── vpn-status.txt        # VPN ativa atual
+├── current-ip.txt        # IP atual via VPN
+├── used-vpns.txt         # VPNs usadas nesta sessão
+└── burned-vpns.txt       # VPNs que falharam (persistente)
+
+/tmp/
+├── opencode-charger-vpn.pid       # PID do OpenVPN
+├── opencode-charger-opencode.pid  # PID do OpenCode
+├── opencode-charger-watchdog.pid  # PID do watchdog
+├── opencode-charger-vpn.log       # Log do OpenVPN
+└── opencode-charger-opencode.log  # Log do OpenCode
+```
 
 ---
 
@@ -182,25 +130,110 @@ instalado — responder `n` (ou dar Enter) pula a instalação.
 
 | Programa | Obrigatório? | Para quê? |
 |----------|-------------|-----------|
-| `opencode` | ✅ Sim | O programa protegido (instale via [instalador oficial](https://opencode.ai)) |
-| `curl` | ✅ Sim | Testar proxies e verificar IP |
+| `opencode` | ✅ Sim | O programa protegido |
+| `openvpn` | ✅ Sim | Conectar VPNs |
+| `curl` | ✅ Sim | Testar IP e conectividade |
 | `bash` 4+ | ✅ Sim | Script shell |
-| `systemctl` | ❌ Opcional | Propagar proxy para serviços systemd |
-| `sudo` | ❌ Opcional | Operações de rede/VPN |
+| `sudo` | ✅ Sim | OpenVPN precisa root |
 
----
+### Instalação rápida (Ubuntu/Debian)
 
-## 📁 Estrutura
-
-```
-opencode-changer/
-├── ipswap.sh          # Script principal (shell)
-├── ipswap             # Link/cópia em ~/.local/bin/
-└── README.md
+```bash
+sudo apt update && sudo apt install -y openvpn curl
+curl -fsSL https://opencode.ai/install | bash
 ```
 
 ---
 
-## 📝 Licença
+## 🔄 Como funciona a rotação de VPNs
 
-Uso livre.
+### Pool de VPNs
+- Você coloca quantos `.ovpn` quiser em `~/.config/opencode-charger/vpn-configs/`
+- O script usa **uma por vez**, em ordem alfabética
+
+### VPNs "Queimadas" (burned)
+- Se uma VPN falha no teste "Olá" → vai para `burned-vpns.txt`
+- **Persiste entre sessões** — não tenta de novo até você fazer `reset`
+- Útil para VPNs que o VPNBOOK desativou ou que o OpenCode bloqueou
+
+### VPNs "Usadas" (used)
+- VPNs testadas nesta sessão → `used-vpns.txt`
+- **Reseta a cada execução** do comando principal
+- Evita loop infinito na mesma sessão
+
+### Reset
+```bash
+./ligar_opencode_charger reset
+```
+Limpa `used-vpns.txt` E `burned-vpns.txt` — volta ao estado inicial.
+
+---
+
+## 📝 Exemplo de Uso Completo
+
+```bash
+# 1. Primeira vez: configure
+./ligar_opencode_charger setup
+# → Mostra onde colocar .ovpn, verifica deps, testa sudo
+
+# 2. Baixe VPNs do VPNBOOK e coloque na pasta indicada
+#    ~/.config/opencode-charger/vpn-configs/
+
+# 3. Rode!
+./ligar_opencode_charger
+# → Conecta VPN, testa "Olá" no OpenCode, abre OpenCode, watchdog ativo
+
+# 4. Use o OpenCode normalmente
+#    Se der rate limit ou VPN cair → troca automática
+
+# 5. Ctrl+C para sair
+#    → VPN desconectada, OpenCode fechado, tudo limpo
+
+# 6. Próxima vez: só roda de novo
+./ligar_opencode_charger
+# → Pega próxima VPN do pool (não queimada)
+```
+
+---
+
+## ⚠️ Notas Importantes
+
+1. **VPNBOOK muda senhas periodicamente** — os `.ovpn` podem expirar. Baixe novos quando pararem de funcionar.
+
+2. **OpenVPN cria interface tun0** — precisa de root (sudo). Configure NOPASSWD para não digitar senha.
+
+3. **DNS vazamento** — o script faz backup/restaura `/etc/resolv.conf`, mas verifique com `dnsleaktest.com` se necessário.
+
+4. **Múltiplas execuções** — só rode uma instância por vez. O script usa arquivos de lock em `/tmp/`.
+
+5. **Logs** — veja `/tmp/opencode-charger-*.log` se algo der errado.
+
+---
+
+## 📦 Instalação em Novo PC
+
+```bash
+# 1. Clone o repo
+git clone https://github.com/heroricky/opencode-changer.git
+cd opencode-changer
+
+# 2. Torne executável
+chmod +x ligar_opencode_charger
+
+# 3. Setup (instala deps, mostra onde por VPNs)
+./ligar_opencode_charger setup
+
+# 4. Baixe VPNs do VPNBOOK para a pasta indicada
+
+# 5. Configure sudo NOPASSWD (opcional mas recomendado)
+echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn" | sudo tee /etc/sudoers.d/opencode-charger
+
+# 6. Use!
+./ligar_opencode_charger
+```
+
+---
+
+## 📄 Licença
+
+Uso livre. Baseado no projeto original ipswap (proxy rotation) adaptado para VPN.

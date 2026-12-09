@@ -1,0 +1,787 @@
+#!/bin/bash
+# =============================================================================
+#  opencode-charger2.0 - VPN Rotation for OpenCode
+#  Bypass rate limits do OpenCode trocando VPN automaticamente
+#  Usa VPNBOOK: pool de VPNs configurável pelo usuário
+#  Plug-and-play: ativa VPN ao iniciar, limpa ao sair
+# =============================================================================
+set -eEuo pipefail
+trap 'cleanup; echo >&2; echo "  ✗ Erro inesperado. Execute: ./ligar_opencode_charger setup" >&2' ERR
+
+VERSION="2.0.0"
+
+# Se executado via sudo, usa o home do usuário real (não /root)
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  export HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 2>/dev/null || eval echo "~$SUDO_USER")"
+fi
+
+# ---- Cores ----
+R="\033[31m" G="\033[32m" Y="\033[33m" C="\033[36m" B="\033[1m" N="\033[0m"
+
+# ---- Diretórios ----
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode-charger"
+VPN_CONFIG_DIR="$CONFIG_DIR/vpn-configs"
+VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
+VPN_PID_FILE="/tmp/opencode-charger-vpn.pid"
+OPENCODE_PID_FILE="/tmp/opencode-charger-opencode.pid"
+USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
+BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
+mkdir -p "$CACHE_DIR" "$CONFIG_DIR" "$VPN_CONFIG_DIR"
+
+# ---- Config ----
+VPN_CONNECT_TIMEOUT=30
+VPN_TEST_TIMEOUT=10
+WATCHDOG_INTERVAL=30
+MAX_RESTARTS=5
+AUTO_RESTART_DELAY=3
+HELLO_MESSAGE="Olá"
+OPENCODE_TEST_TIMEOUT=15
+
+# =============================================================================
+#  UTILITÁRIOS
+# =============================================================================
+log()    { printf "  ${G}✓${N} %s\n" "$1" >&2; }
+warn()   { printf "  ${Y}ℹ${N} %s\n" "$1" >&2; }
+err()    { printf "  ${R}✗${N} %s\n" "$1" >&2; }
+step()   { printf "  ${C}[%d/%d]${N} %s\n" "$1" "$2" "$3" >&2; }
+has()    { command -v "$1" &>/dev/null; }
+
+banner() {
+  printf "${C}  ╔══════════════════════════════════════════╗${N}\n"
+  printf "${C}  ║  ⚡ OpenCode Charger v%-10s         ║${N}\n" "$VERSION"
+  printf "${C}  ║  Bypass rate limits com rotação VPN    ║${N}\n"
+  printf "${C}  ╚══════════════════════════════════════════╝${N}\n"
+  echo
+}
+
+get_ip() {
+  curl -s --max-time 5 --noproxy '*' "https://api.ipify.org?format=text" 2>/dev/null ||
+  curl -s --max-time 5 --noproxy '*' "https://ifconfig.me/ip" 2>/dev/null ||
+  echo ""
+}
+
+cleanup() {
+  # Mata OpenCode se estiver rodando
+  if [[ -f "$OPENCODE_PID_FILE" ]]; then
+    local pid
+    pid=$(<"$OPENCODE_PID_FILE")
+    kill "$pid" 2>/dev/null || true
+    rm -f "$OPENCODE_PID_FILE"
+  fi
+
+  # Mata VPN se estiver rodando
+  if [[ -f "$VPN_PID_FILE" ]]; then
+    local pid
+    pid=$(<"$VPN_PID_FILE")
+    kill "$pid" 2>/dev/null || true
+    # Mata também processos filhos do openvpn
+    pkill -P "$pid" 2>/dev/null || true
+    rm -f "$VPN_PID_FILE"
+  fi
+
+  # Mata qualquer openvpn órfão nosso
+  pkill -f "opencode-charger" 2>/dev/null || true
+
+  # Restaura resolv.conf se necessário
+  restore_dns
+}
+
+restore_dns() {
+  # Tenta restaurar DNS original
+  if [[ -f "/tmp/opencode-charger-resolv.conf.backup" ]]; then
+    sudo cp /tmp/opencode-charger-resolv.conf.backup /etc/resolv.conf 2>/dev/null || true
+    rm -f /tmp/opencode-charger-resolv.conf.backup
+  fi
+}
+
+# =============================================================================
+#  VPN MANAGEMENT
+# =============================================================================
+
+# Lista VPNs disponíveis no diretório de config
+list_vpns() {
+  find "$VPN_CONFIG_DIR" -name "*.ovpn" -type f 2>/dev/null | sort
+}
+
+# Conta VPNs disponíveis
+count_vpns() {
+  list_vpns | wc -l
+}
+
+# Lê lista de VPNs queimadas
+read_burned() {
+  [[ -f "$BURNED_VPNS_FILE" ]] && cat "$BURNED_VPNS_FILE" || echo ""
+}
+
+# Marca VPN como queimada
+mark_burned() {
+  local vpn="$1"
+  echo "$vpn" >> "$BURNED_VPNS_FILE"
+  sort -u "$BURNED_VPNS_FILE" -o "$BURNED_VPNS_FILE"
+}
+
+# Lê lista de VPNs usadas nesta sessão
+read_used() {
+  [[ -f "$USED_VPNS_FILE" ]] && cat "$USED_VPNS_FILE" || echo ""
+}
+
+# Marca VPN como usada
+mark_used() {
+  local vpn="$1"
+  echo "$vpn" >> "$USED_VPNS_FILE"
+}
+
+# Reseta VPNs usadas (nova sessão)
+reset_used() {
+  rm -f "$USED_VPNS_FILE"
+}
+
+# Pega próxima VPN não queimada e não usada
+get_next_vpn() {
+  local vpns=()
+  local burned=()
+  local used=()
+
+  mapfile -t vpns < <(list_vpns)
+  mapfile -t burned < <(read_burned)
+  mapfile -t used < <(read_used)
+
+  for vpn in "${vpns[@]}"; do
+    local basename_vpn
+    basename_vpn=$(basename "$vpn")
+
+    # Verifica se está queimada
+    local is_burned=false
+    for b in "${burned[@]}"; do
+      [[ "$b" == "$basename_vpn" ]] && is_burned=true && break
+    done
+    [[ "$is_burned" == true ]] && continue
+
+    # Verifica se já foi usada
+    local is_used=false
+    for u in "${used[@]}"; do
+      [[ "$u" == "$basename_vpn" ]] && is_used=true && break
+    done
+    [[ "$is_used" == true ]] && continue
+
+    echo "$vpn"
+    return 0
+  done
+
+  return 1
+}
+
+# Testa se VPN está funcionando (conecta e testa IP)
+test_vpn() {
+  local vpn_config="$1"
+  local vpn_name
+  vpn_name=$(basename "$vpn_config")
+
+  step 1 3 "Conectando VPN: $vpn_name"
+
+  # Backup do resolv.conf
+  cp /etc/resolv.conf /tmp/opencode-charger-resolv.conf.backup 2>/dev/null || true
+
+  # Conecta VPN em background
+  sudo openvpn --config "$vpn_config" --daemon --writepid "$VPN_PID_FILE" \
+    --log-append /tmp/opencode-charger-vpn.log 2>&1
+
+  local vpn_pid
+  vpn_pid=$(<"$VPN_PID_FILE" 2>/dev/null || echo "")
+
+  if [[ -z "$vpn_pid" ]] || ! kill -0 "$vpn_pid" 2>/dev/null; then
+    err "Falha ao iniciar OpenVPN"
+    return 1
+  fi
+
+  # Aguarda conexão estabelecer
+  step 2 3 "Aguardando conexão VPN..."
+  local connected=false
+  for i in {1..30}; do
+    if ip route show | grep -q "tun0"; then
+      connected=true
+      break
+    fi
+    sleep 1
+  done
+
+  if [[ "$connected" != true ]]; then
+    err "VPN não conectou (tun0 não apareceu)"
+    kill "$vpn_pid" 2>/dev/null || true
+    return 1
+  fi
+
+  log "VPN conectada (tun0 ativo)"
+
+  # Testa IP
+  step 3 3 "Testando IP via VPN..."
+  local ip
+  ip=$(get_ip)
+
+  if [[ -z "$ip" ]]; then
+    err "Não conseguiu obter IP via VPN"
+    kill "$vpn_pid" 2>/dev/null || true
+    return 1
+  fi
+
+  log "IP via VPN: $ip"
+  echo "$ip" > "$CACHE_DIR/current-ip.txt"
+  echo "$vpn_name" > "$VPN_STATUS_FILE"
+
+  return 0
+}
+
+# Desconecta VPN atual
+disconnect_vpn() {
+  if [[ -f "$VPN_PID_FILE" ]]; then
+    local pid
+    pid=$(<"$VPN_PID_FILE")
+    kill "$pid" 2>/dev/null || true
+    pkill -P "$pid" 2>/dev/null || true
+    rm -f "$VPN_PID_FILE"
+  fi
+  restore_dns
+  rm -f "$VPN_STATUS_FILE" "$CACHE_DIR/current-ip.txt"
+}
+
+# =============================================================================
+#  OPENCODE INTEGRATION
+# =============================================================================
+
+# Testa OpenCode enviando "Olá"
+test_opencode() {
+  local timeout="${1:-$OPENCODE_TEST_TIMEOUT}"
+
+  # Cria um script de teste para o opencode
+  local test_script="/tmp/opencode-charger-test.sh"
+  cat > "$test_script" << 'EOF'
+#!/bin/bash
+echo "Olá" | timeout 10 opencode 2>&1 | head -20
+EOF
+  chmod +x "$test_script"
+
+  # Executa com timeout
+  if timeout "$timeout" bash "$test_script" 2>&1 | grep -q "Olá\|Hello\|Hi\|👋"; then
+    return 0
+  fi
+
+  return 1
+}
+
+# Inicia OpenCode
+start_opencode() {
+  step 1 1 "Iniciando OpenCode..."
+
+  # Executa opencode em background
+  opencode > /tmp/opencode-charger-opencode.log 2>&1 &
+  local pid=$!
+  echo "$pid" > "$OPENCODE_PID_FILE"
+
+  log "OpenCode iniciado (PID: $pid)"
+
+  # Aguarda um pouco para estabilizar
+  sleep 3
+
+  # Testa se está respondendo
+  if test_opencode; then
+    log "OpenCode respondendo corretamente"
+    return 0
+  else
+    err "OpenCode não respondeu ao teste"
+    kill "$pid" 2>/dev/null || true
+    rm -f "$OPENCODE_PID_FILE"
+    return 1
+  fi
+}
+
+# Watchdog: monitora VPN e OpenCode
+watchdog() {
+  local restarts=0
+
+  while true; do
+    sleep "$WATCHDOG_INTERVAL"
+
+    # Verifica se VPN ainda está conectada
+    if ! ip route show | grep -q "tun0"; then
+      warn "VPN caiu! Tentando reconectar..."
+      if (( restarts >= MAX_RESTARTS )); then
+        err "Máximo de restarts atingido ($MAX_RESTARTS)"
+        break
+      fi
+
+      ((restarts++))
+      log "Restart #$restarts/$MAX_RESTARTS"
+
+      # Tenta próxima VPN
+      if rotate_vpn; then
+        if start_opencode; then
+          log "Restart bem-sucedido!"
+          continue
+        fi
+      fi
+
+      err "Falha no restart"
+      break
+    fi
+
+    # Verifica se OpenCode ainda está rodando
+    if [[ -f "$OPENCODE_PID_FILE" ]]; then
+      local pid
+      pid=$(<"$OPENCODE_PID_FILE")
+      if ! kill -0 "$pid" 2>/dev/null; then
+        warn "OpenCode morreu, reiniciando..."
+        if start_opencode; then
+          log "OpenCode reiniciado"
+        else
+          err "Falha ao reiniciar OpenCode"
+          break
+        fi
+      fi
+    fi
+  done
+}
+
+# Rotaciona para próxima VPN
+rotate_vpn() {
+  disconnect_vpn
+
+  local next_vpn
+  next_vpn=$(get_next_vpn)
+
+  if [[ -z "$next_vpn" ]]; then
+    err "Todas as VPNs foram usadas ou queimadas!"
+    err "Execute 'reset' para limpar o histórico ou adicione mais VPNs"
+    return 1
+  fi
+
+  local vpn_name
+  vpn_name=$(basename "$next_vpn")
+
+  log "Trocando para VPN: $vpn_name"
+  mark_used "$vpn_name"
+
+  if test_vpn "$next_vpn"; then
+    return 0
+  else
+    err "VPN $vpn_name falhou, marcando como queimada"
+    mark_burned "$vpn_name"
+    return rotate_vpn
+  fi
+}
+
+# =============================================================================
+#  SETUP & CONFIGURATION
+# =============================================================================
+
+cmd_setup() {
+  banner
+  echo "  📋 Configuração do OpenCode Charger v$VERSION"
+  echo
+
+  # Verifica dependências
+  step 1 4 "Verificando dependências..."
+  local missing=()
+
+  for cmd in openvpn curl opencode; do
+    if has "$cmd"; then
+      log "$cmd: OK"
+    else
+      err "$cmd: NÃO ENCONTRADO"
+      missing+=("$cmd")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo
+    warn "Dependências faltando: ${missing[*]}"
+    echo "  Instale com:"
+    for m in "${missing[@]}"; do
+      case "$m" in
+        openvpn) echo "    sudo apt install openvpn" ;;
+        curl) echo "    sudo apt install curl" ;;
+        opencode) echo "    curl -fsSL https://opencode.ai/install | bash" ;;
+      esac
+    done
+    echo
+  fi
+
+  # Verifica VPN configs
+  step 2 4 "Verificando configurações VPN..."
+  local vpn_count
+  vpn_count=$(count_vpns)
+
+  if [[ $vpn_count -eq 0 ]]; then
+    warn "Nenhuma configuração VPN encontrada em $VPN_CONFIG_DIR"
+    echo
+    echo "  📥 Como adicionar VPNs do VPNBOOK:"
+    echo "  1. Acesse: https://www.vpnbook.com/freevpn"
+    echo "  2. Baixe os arquivos .ovpn (OpenVPN)"
+    echo "  3. Coloque em: $VPN_CONFIG_DIR/"
+    echo "  4. Rode este setup novamente"
+    echo
+    echo "  Exemplo:"
+    echo "    mkdir -p $VPN_CONFIG_DIR"
+    echo "    cd $VPN_CONFIG_DIR"
+    echo "    wget https://www.vpnbook.com/free-openvpn-account/VPNBook.com-OpenVPN-Euro1.zip"
+    echo "    unzip *.zip"
+    echo "    rm *.zip"
+    echo
+  else
+    log "$vpn_count configuração(ões) VPN encontrada(s):"
+    list_vpns | while read -r vpn; do
+      echo "    - $(basename "$vpn")"
+    done
+  fi
+
+  # Verifica sudo para openvpn
+  step 3 4 "Verificando permissões sudo..."
+  if sudo -n true 2>/dev/null; then
+    log "sudo sem senha: OK"
+  else
+    warn "sudo requer senha (openvpn precisa de root)"
+    echo "  Configure NOPASSWD para openvpn:"
+    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn\" | sudo tee /etc/sudoers.d/opencode-charger"
+  fi
+
+  # Testa VPN atual se houver
+  step 4 4 "Testando VPN (se houver)..."
+  if [[ $vpn_count -gt 0 ]]; then
+    local first_vpn
+    first_vpn=$(list_vpns | head -1)
+    if test_vpn "$first_vpn"; then
+      log "VPN de teste funcionando!"
+      disconnect_vpn
+    else
+      warn "VPN de teste falhou (pode ser normal se não tiver credenciais)"
+    fi
+  fi
+
+  echo
+  log "Setup concluído!"
+  echo
+  echo "  Próximos passos:"
+  echo "    ./ligar_opencode_charger          # Inicia com rotação automática"
+  echo "    ./ligar_opencode_charger vpn      # Apenas conecta VPN (sem OpenCode)"
+  echo "    ./ligar_opencode_charger ip       # Mostra IP atual"
+  echo "    ./ligar_opencode_charger list     # Lista VPNs disponíveis"
+  echo "    ./ligar_opencode_charger reset    # Reseta VPNs usadas/queimadas"
+  echo "    ./ligar_opencode_charger status   # Status atual"
+}
+
+# =============================================================================
+#  COMANDOS PRINCIPAIS
+# =============================================================================
+
+cmd_vpn_only() {
+  banner
+  echo "  🌐 Modo VPN apenas (sem OpenCode)"
+  echo
+
+  reset_used
+
+  local next_vpn
+  next_vpn=$(get_next_vpn)
+
+  if [[ -z "$next_vpn" ]]; then
+    err "Nenhuma VPN disponível!"
+    return 1
+  fi
+
+  local vpn_name
+  vpn_name=$(basename "$next_vpn")
+
+  log "Conectando: $vpn_name"
+  mark_used "$vpn_name"
+
+  if test_vpn "$next_vpn"; then
+    local ip
+    ip=$(<"$CACHE_DIR/current-ip.txt")
+    log "VPN ativa! IP: $ip"
+    echo
+    echo "  Pressione Ctrl+C para desconectar"
+
+    # Mantém rodando até Ctrl+C
+    while true; do
+      sleep 60
+      if ! ip route show | grep -q "tun0"; then
+        warn "VPN caiu, tentando reconectar..."
+        if ! rotate_vpn; then
+          err "Sem mais VPNs disponíveis"
+          break
+        fi
+      fi
+    done
+  else
+    err "Falha ao conectar VPN"
+    mark_burned "$vpn_name"
+    return 1
+  fi
+}
+
+cmd_main() {
+  banner
+  echo "  🚀 Modo Plug-and-Play: VPN + OpenCode + Watchdog"
+  echo
+
+  reset_used
+
+  # Loop principal: tenta VPNs até uma funcionar com OpenCode
+  while true; do
+    local next_vpn
+    next_vpn=$(get_next_vpn)
+
+    if [[ -z "$next_vpn" ]]; then
+      err "Todas as VPNs foram usadas ou queimadas!"
+      err "Execute './ligar_opencode_charger reset' para limpar histórico"
+      return 1
+    fi
+
+    local vpn_name
+    vpn_name=$(basename "$next_vpn")
+
+    step 1 3 "Tentando VPN: $vpn_name"
+    mark_used "$vpn_name"
+
+    if test_vpn "$next_vpn"; then
+      log "VPN conectada com sucesso"
+
+      step 2 3 "Testando OpenCode via VPN..."
+      if start_opencode; then
+        log "OpenCode funcionando!"
+
+        step 3 3 "Iniciando watchdog (monitora a cada ${WATCHDOG_INTERVAL}s)..."
+        echo
+        log "🎉 Tudo pronto! OpenCode rodando com VPN rotativa"
+        echo "    Pressione Ctrl+C para sair e limpar tudo"
+        echo
+
+        # Inicia watchdog em background
+        watchdog &
+        local watchdog_pid=$!
+        echo "$watchdog_pid" > /tmp/opencode-charger-watchdog.pid
+
+        # Aguarda OpenCode terminar (ou Ctrl+C)
+        if [[ -f "$OPENCODE_PID_FILE" ]]; then
+          local opencode_pid
+          opencode_pid=$(<"$OPENCODE_PID_FILE")
+          wait "$opencode_pid" 2>/dev/null || true
+        fi
+
+        # Cleanup
+        kill "$watchdog_pid" 2>/dev/null || true
+        rm -f /tmp/opencode-charger-watchdog.pid
+        cleanup
+
+        log "Sessão finalizada, VPN removida"
+        return 0
+      else
+        err "OpenCode não funcionou com esta VPN"
+        mark_burned "$vpn_name"
+        disconnect_vpn
+        continue
+      fi
+    else
+      err "VPN $vpn_name falhou"
+      mark_burned "$vpn_name"
+      continue
+    fi
+  done
+}
+
+cmd_ip() {
+  banner
+  echo "  🌍 Verificação de IP"
+  echo
+
+  local ip_sem_vpn
+  ip_sem_vpn=$(get_ip)
+  echo "  IP sem VPN: ${ip_sem_vpn:-"N/A"}"
+
+  if [[ -f "$CACHE_DIR/current-ip.txt" ]]; then
+    local ip_com_vpn
+    ip_com_vpn=$(<"$CACHE_DIR/current-ip.txt")
+    echo "  IP com VPN: $ip_com_vpn"
+
+    if [[ -f "$VPN_STATUS_FILE" ]]; then
+      local vpn_name
+      vpn_name=$(<"$VPN_STATUS_FILE")
+      echo "  VPN ativa: $vpn_name"
+    fi
+  else
+    echo "  IP com VPN: N/A (VPN não ativa)"
+  fi
+}
+
+cmd_list() {
+  banner
+  echo "  📋 VPNs Disponíveis"
+  echo
+
+  local vpns=()
+  mapfile -t vpns < <(list_vpns)
+
+  if [[ ${#vpns[@]} -eq 0 ]]; then
+    warn "Nenhuma VPN configurada em $VPN_CONFIG_DIR"
+    return 0
+  fi
+
+  local burned=()
+  mapfile -t burned < <(read_burned)
+
+  local used=()
+  mapfile -t used < <(read_used)
+
+  for vpn in "${vpns[@]}"; do
+    local name
+    name=$(basename "$vpn")
+
+    local status="✅ Disponível"
+    local is_burned=false
+    local is_used=false
+
+    for b in "${burned[@]}"; do
+      [[ "$b" == "$name" ]] && is_burned=true && break
+    done
+
+    for u in "${used[@]}"; do
+      [[ "$u" == "$name" ]] && is_used=true && break
+    done
+
+    if [[ "$is_burned" == true ]]; then
+      status="🔴 Queimada"
+    elif [[ "$is_used" == true ]]; then
+      status="🟡 Usada nesta sessão"
+    fi
+
+    echo "  $name  [$status]"
+  done
+
+  echo
+  echo "  Total: ${#vpns[@]} | Queimadas: ${#burned[@]} | Usadas: ${#used[@]}"
+}
+
+cmd_reset() {
+  banner
+  echo "  🔄 Resetando histórico de VPNs"
+  echo
+
+  rm -f "$USED_VPNS_FILE" "$BURNED_VPNS_FILE"
+
+  log "Histórico de VPNs usadas limpo"
+  log "Lista de VPNs queimadas limpa"
+  echo
+  log "Pronto para nova sessão!"
+}
+
+cmd_status() {
+  banner
+  echo "  📊 Status Atual"
+  echo
+
+  # VPN
+  if [[ -f "$VPN_STATUS_FILE" ]]; then
+    local vpn_name ip
+    vpn_name=$(<"$VPN_STATUS_FILE")
+    ip=$(<"$CACHE_DIR/current-ip.txt" 2>/dev/null || echo "N/A")
+    log "VPN ativa: $vpn_name (IP: $ip)"
+  else
+    warn "VPN: Inativa"
+  fi
+
+  # OpenCode
+  if [[ -f "$OPENCODE_PID_FILE" ]]; then
+    local pid
+    pid=$(<"$OPENCODE_PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      log "OpenCode: Rodando (PID: $pid)"
+    else
+      warn "OpenCode: Processo morto (PID: $pid)"
+    fi
+  else
+    warn "OpenCode: Não iniciado"
+  fi
+
+  # Watchdog
+  if [[ -f /tmp/opencode-charger-watchdog.pid ]]; then
+    local pid
+    pid=$(</tmp/opencode-charger-watchdog.pid)
+    if kill -0 "$pid" 2>/dev/null; then
+      log "Watchdog: Ativo (PID: $pid)"
+    else
+      warn "Watchdog: Morto"
+    fi
+  else
+    warn "Watchdog: Inativo"
+  fi
+
+  # Contadores
+  local total burned used
+  total=$(count_vpns)
+  burned=$(wc -l < "$BURNED_VPNS_FILE" 2>/dev/null || echo 0)
+  used=$(wc -l < "$USED_VPNS_FILE" 2>/dev/null || echo 0)
+
+  echo
+  echo "  VPNs total: $total | Queimadas: $burned | Usadas nesta sessão: $used"
+}
+
+cmd_help() {
+  banner
+  echo "  Uso: ./ligar_opencode_charger [comando]"
+  echo
+  echo "  Comandos:"
+  echo "    (sem args)    🚀 Modo principal: VPN + OpenCode + Watchdog"
+  echo "    vpn           🌐 Apenas conecta VPN (sem OpenCode)"
+  echo "    ip            🌍 Mostra IP atual (com e sem VPN)"
+  echo "    list          📋 Lista VPNs disponíveis e status"
+  echo "    reset         🔄 Reseta VPNs usadas/queimadas"
+  echo "    status        📊 Status atual da VPN, OpenCode e Watchdog"
+  echo "    setup         ⚙️  Diagnóstico e configuração inicial"
+  echo "    help          📖 Esta ajuda"
+  echo "    version       📦 Versão"
+  echo
+  echo "  Diretórios:"
+  echo "    VPN configs:  $VPN_CONFIG_DIR/"
+  echo "    Cache:        $CACHE_DIR/"
+  echo "    Config:       $CONFIG_DIR/"
+  echo
+  echo "  Fluxo principal:"
+  echo "    1. Lê próxima VPN não queimada/não usada"
+  echo "    2. Conecta via OpenVPN (precisa sudo)"
+  echo "    3. Testa IP e conectividade"
+  echo "    4. Inicia OpenCode e testa com 'Olá'"
+  echo "    5. Watchdog monitora a cada ${WATCHDOG_INTERVAL}s"
+  echo "    6. Se VPN cair → troca para próxima automaticamente"
+  echo "    7. Ao sair → desconecta VPN e limpa tudo"
+  echo
+  echo "  VPNBOOK:"
+  echo "    Baixe .ovpn de https://www.vpnbook.com/freevpn"
+  echo "    Coloque em $VPN_CONFIG_DIR/"
+}
+
+cmd_version() {
+  echo "opencode-charger v$VERSION"
+}
+
+# =============================================================================
+#  MAIN
+# =============================================================================
+
+main() {
+  local cmd="${1:-main}"
+
+  case "$cmd" in
+    vpn)        cmd_vpn_only ;;
+    ip)         cmd_ip ;;
+    list)       cmd_list ;;
+    reset)      cmd_reset ;;
+    status)     cmd_status ;;
+    setup)      cmd_setup ;;
+    help|-h|--help) cmd_help ;;
+    version|-v|--version) cmd_version ;;
+    main|go|run) cmd_main ;;
+    *)          err "Comando desconhecido: $cmd"; cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"
