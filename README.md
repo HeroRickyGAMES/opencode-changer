@@ -2,7 +2,7 @@
 
 **Bypass rate limits do OpenCode trocando VPN automaticamente.**
 
-Ferramenta **plug-and-play**: ativa VPN do VPNBOOK, abre o OpenCode, valida com "Olá", e **limpa tudo ao sair**. Rotação automática de VPN com watchdog.
+Ferramenta **plug-and-play**: ativa VPN do VPNBOOK em um network namespace isolado, valida com "Olá" e abre o OpenCode (CLI ou Desktop). Ao sair, **desconecta e limpa tudo**.
 
 ---
 
@@ -14,14 +14,12 @@ Ferramenta **plug-and-play**: ativa VPN do VPNBOOK, abre o OpenCode, valida com 
 
 Isso já faz tudo:
 1. **Lê próxima VPN não queimada** do pool configurado
-2. **Conecta via OpenVPN** (precisa sudo)
-3. **Valida conexão** - testa IP e rota tun0
+2. **Conecta via OpenVPN** dentro do namespace isolado (precisa sudo)
+3. **Valida conexão** — testa IP de dentro do namespace
 4. **Envia "Olá" ao OpenCode** via VPN (timeout 15s) — prova que a VPN funciona
-5. **Se não responder** → marca VPN como queimada e tenta a próxima
-6. **Inicia OpenCode** com a VPN ativa
-7. **Watchdog em background** testa VPN a cada 30s
-8. **Se VPN cair** → troca automaticamente para próxima e reinicia OpenCode
-9. **Ao sair (Ctrl+C)** → desconecta VPN, mata OpenCode, limpa tudo — zero sujeira
+5. **Se não responder** (limite/bloqueio) → marca VPN como queimada e tenta a próxima
+6. **Abre um shell isolado** com a VPN ativa (ou o **OpenCode Desktop** com `desktop`)
+7. **Ao sair (`exit`/fechar a janela)** → desconecta a VPN e limpa tudo
 
 ---
 
@@ -29,15 +27,103 @@ Isso já faz tudo:
 
 | Comando | Descrição |
 |---------|-----------|
-| `./ligar_opencode_charger` | 🚀 **Principal**: VPN + OpenCode + Watchdog + Auto-rotação |
+| `./ligar_opencode_charger` | 🚀 **Principal**: VPN + OpenCode CLI em shell isolado |
+| `./ligar_opencode_charger desktop` | 🖥️ VPN + **OpenCode Desktop** (app Electron) |
 | `./ligar_opencode_charger vpn` | 🌐 Apenas conecta VPN (sem OpenCode, mantém ativa) |
 | `./ligar_opencode_charger ip` | 🌍 Mostra IP (com e sem VPN) |
 | `./ligar_opencode_charger list` | 📋 Lista VPNs disponíveis e status (queimada/usada/disponível) |
 | `./ligar_opencode_charger reset` | 🔄 Reseta VPNs usadas e queimadas (nova sessão limpa) |
-| `./ligar_opencode_charger status` | 📊 Status atual: VPN, OpenCode, Watchdog |
+| `./ligar_opencode_charger status` | 📊 Status atual: namespace, VPN e OpenCode Desktop |
 | `./ligar_opencode_charger setup` | ⚙️ Diagnóstico completo + instruções de configuração |
 | `./ligar_opencode_charger help` | 📖 Ajuda |
 | `./ligar_opencode_charger version` | 📦 Versão |
+
+---
+
+## 🖥️ Usar o OpenCode Desktop pelo terminal (com VPN)
+
+O OpenCode Desktop é o app Electron instalado pelo pacote `opencode`
+(binário `ai.opencode`, normalmente em `/opt/OpenCode/ai.opencode`).
+O comando `desktop` roda **o app inteiro dentro do mesmo network namespace
+da VPN**, então tanto a interface quanto o servidor embutido do OpenCode
+usam o IP da VPN — e o resto do sistema continua na sua rede normal.
+
+```bash
+# Feche qualquer OpenCode Desktop já aberto primeiro
+./ligar_opencode_charger desktop
+```
+
+O que acontece:
+
+1. Conecta a próxima VPN do pool (dentro do namespace `opencharger`)
+2. Valida o IP e envia `"Olá"` pelo OpenCode (igual ao comando principal)
+3. Abre o **OpenCode Desktop** já dentro da VPN, com a janela normal
+4. Mantém a VPN ativa enquanto o app estiver aberto
+5. Ao **fechar a janela** → VPN desconectada automaticamente
+6. `Ctrl+C` no terminal → encerra o app + VPN
+
+### Por que precisa de um comando próprio?
+
+Apps gráficos (Electron/Chromium) precisam de variáveis que o `sudo`
+normalmente descarta (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`). O script repassa essas
+variáveis explicitamente para dentro do namespace, senão o app nem abre
+a janela. Por isso **não basta** rodar `sudo ip netns exec opencharger ai.opencode`
+na mão.
+
+### Instância única (importante)
+
+O OpenCode Desktop usa **instância única**: se já existir uma janela aberta
+(fora da VPN), abrir de novo só reaproveita a janela antiga e o processo novo
+sai na hora — ou seja, você continuaria **fora** da VPN. O script detecta isso
+e pede para fechar o app antes.
+
+Se quiser rodar duas instâncias ao mesmo tempo (uma normal, uma na VPN), use
+um perfil separado:
+
+```bash
+./ligar_opencode_charger desktop \
+  --user-data-dir="$HOME/.config/ai.opencode.desktop-vpn"
+```
+
+> O perfil separado tem configurações/login próprios. Para uso normal,
+> prefira fechar o app e usar o perfil padrão.
+
+### Alternativa manual (sem o comando `desktop`)
+
+Dá para abrir um shell já dentro da VPN e iniciar o app de lá:
+
+```bash
+./ligar_opencode_charger vpn
+# dentro do shell isolado:
+ai.opencode
+```
+
+O shell recebe as mesmas variáveis gráficas, então a janela abre normalmente.
+Ao sair do shell (`exit`), a VPN é desconectada.
+
+### Argumentos extras e troubleshooting
+
+Tudo que vier depois de `desktop` é repassado para o app:
+
+```bash
+# Perfil separado
+./ligar_opencode_charger desktop --user-data-dir="$HOME/.config/ai.opencode.desktop-vpn"
+
+# Se o Chromium reclamar do sandbox no seu sistema
+./ligar_opencode_charger desktop --no-sandbox
+
+# Forçar outro binário do app
+OPENCODE_DESKTOP_BIN=/caminho/ai.opencode ./ligar_opencode_charger desktop
+```
+
+| Problema | Causa provável / solução |
+|----------|--------------------------|
+| "Já existe uma instância..." | Feche o OpenCode Desktop ou use `--user-data-dir` com outro perfil |
+| App abre e fecha na hora | Provável instância única ativa — veja acima |
+| Janela não abre / erro de display | Rode a partir do terminal da sessão gráfica (com `DISPLAY`/Wayland válidos) |
+| `ai.opencode: command not found` | Instale o pacote desktop ou use `OPENCODE_DESKTOP_BIN=...` |
+| App sem internet | Confira o status com `./ligar_opencode_charger status` e o log em `~/.cache/opencode-charger/vpn.log` |
 
 ---
 
@@ -81,21 +167,18 @@ echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn" | sudo tee /etc/sudoers.d/ope
 ## 🧠 Fluxo Completo
 
 ```
-./ligar_opencode_charger
+./ligar_opencode_charger [desktop]
 ├── Reset de VPNs usadas nesta sessão
 ├── Loop principal:
 │   ├── Pega próxima VPN (não queimada, não usada)
-│   ├── Conecta OpenVPN (sudo, daemon, tun0)
-│   ├── Testa IP via API (ipify.org)
+│   ├── Conecta OpenVPN dentro do namespace (sudo, tun0)
+│   ├── Testa IP via API de dentro do namespace
 │   ├── Envia "Olá" ao OpenCode (timeout 15s)
 │   │   ├── [Respondeu] → ✅ VPN válida!
-│   │   └── [Não respondeu] → 🔴 Marca queimada → próxima VPN
-│   ├── Inicia OpenCode
-│   ├── Watchdog (30s):
-│   │   ├── Verifica tun0 ativo
-│   │   ├── Verifica OpenCode vivo
-│   │   └── [Se caiu] → Próxima VPN + restart OpenCode (máx 5x)
-│   └── [Ctrl+C] → Cleanup total
+│   │   └── [Limite/bloqueio] → 🔴 Marca queimada → próxima VPN
+│   ├── Abre shell isolado (comando principal)
+│   │   ou OpenCode Desktop (comando 'desktop')
+│   └── [exit / fechar a janela / Ctrl+C] → Cleanup total
 └── Fim
 ```
 
@@ -116,14 +199,10 @@ opencode-changer/
 ├── vpn-status.txt        # VPN ativa atual
 ├── current-ip.txt        # IP atual via VPN
 ├── used-vpns.txt         # VPNs usadas nesta sessão
-└── burned-vpns.txt       # VPNs que falharam (persistente)
-
-/tmp/
-├── opencode-charger-vpn.pid       # PID do OpenVPN
-├── opencode-charger-opencode.pid  # PID do OpenCode
-├── opencode-charger-watchdog.pid  # PID do watchdog
-├── opencode-charger-vpn.log       # Log do OpenVPN
-└── opencode-charger-opencode.log  # Log do OpenCode
+├── burned-vpns.txt       # VPNs que falharam (persistente)
+├── vpn.pid               # PID do OpenVPN
+├── desktop.pid           # PID do OpenCode Desktop (quando aberto via 'desktop')
+└── vpn.log               # Log do OpenVPN
 ```
 
 ---
@@ -132,7 +211,8 @@ opencode-changer/
 
 | Programa | Obrigatório? | Para quê? |
 |----------|-------------|-----------|
-| `opencode` | ✅ Sim | O programa protegido |
+| `opencode` | ✅ Sim | O programa protegido (CLI) |
+| `ai.opencode` | 🖥️ Opcional | OpenCode Desktop (só para o comando `desktop`) |
 | `openvpn` | ✅ Sim | Conectar VPNs |
 | `curl` | ✅ Sim | Testar IP e conectividade |
 | `bash` 4+ | ✅ Sim | Script shell |
@@ -183,13 +263,15 @@ Limpa `used-vpns.txt` E `burned-vpns.txt` — volta ao estado inicial.
 
 # 3. Rode!
 ./ligar_opencode_charger
-# → Conecta VPN, testa "Olá" no OpenCode, abre OpenCode, watchdog ativo
+# → Conecta VPN, testa "Olá", abre o shell isolado para usar o OpenCode CLI
 
-# 4. Use o OpenCode normalmente
-#    Se der rate limit ou VPN cair → troca automática
+#    Ou, para abrir o app Desktop:
+./ligar_opencode_charger desktop
 
-# 5. Ctrl+C para sair
-#    → VPN desconectada, OpenCode fechado, tudo limpo
+# 4. Use o OpenCode normalmente (dentro do shell isolado ou do app Desktop)
+
+# 5. Saia: 'exit' no shell / feche a janela do Desktop / Ctrl+C
+#    → VPN desconectada, tudo limpo
 
 # 6. Próxima vez: só roda de novo
 ./ligar_opencode_charger
@@ -204,11 +286,11 @@ Limpa `used-vpns.txt` E `burned-vpns.txt` — volta ao estado inicial.
 
 2. **OpenVPN cria interface tun0** — precisa de root (sudo). Configure NOPASSWD para não digitar senha.
 
-3. **DNS vazamento** — o script faz backup/restaura `/etc/resolv.conf`, mas verifique com `dnsleaktest.com` se necessário.
+3. **DNS** — o namespace tem `resolv.conf` próprio (`/etc/netns/opencharger/resolv.conf`); o `/etc/resolv.conf` do host não é alterado.
 
-4. **Múltiplas execuções** — só rode uma instância por vez. O script usa arquivos de lock em `/tmp/`.
+4. **Múltiplas execuções** — só rode uma instância por vez. Os PIDs ficam em `~/.cache/opencode-charger/`. Para o Desktop, feche a instância normal antes (instância única).
 
-5. **Logs** — veja `/tmp/opencode-charger-*.log` se algo der errado.
+5. **Logs** — veja `~/.cache/opencode-charger/vpn.log` se a VPN falhar.
 
 ---
 

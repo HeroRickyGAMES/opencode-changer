@@ -6,13 +6,16 @@
 #  Plug-and-play: ativa VPN ao iniciar, limpa ao sair
 # =============================================================================
 set -eEuo pipefail
-trap 'rc=$?; cleanup; echo >&2; echo "  ✗ Erro inesperado (código $rc) na linha $LINENO:" >&2; echo "    $BASH_COMMAND" >&2' ERR
+trap 'rc=$?; if declare -F cleanup >/dev/null; then cleanup; fi; echo >&2; echo "  ✗ Erro inesperado (código $rc) na linha $LINENO:" >&2; echo "    $BASH_COMMAND" >&2' ERR
 
 VERSION="2.0.0"
 
-# Se executado via sudo, usa o home do usuário real (não /root)
+# Se executado via sudo, usa o usuário/home reais (não root)
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
   export HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 2>/dev/null || eval echo "~$SUDO_USER")"
+  RUN_USER="$SUDO_USER"
+else
+  RUN_USER="$USER"
 fi
 
 # ---- Cores ----
@@ -27,6 +30,7 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
 VPN_CONFIG_DIR="$SCRIPT_DIR/configs"
 VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
 VPN_PID_FILE="$CACHE_DIR/vpn.pid"
+DESKTOP_PID_FILE="$CACHE_DIR/desktop.pid"
 USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
 BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
 mkdir -p "$CACHE_DIR" "$VPN_CONFIG_DIR"
@@ -43,6 +47,20 @@ OPENCODE_TEST_TIMEOUT=15
 # ou ~/.local/bin, que sudo não inclui)
 OPENCODE_BIN="$(command -v opencode 2>/dev/null || echo opencode)"
 
+# Caminho do OpenCode Desktop (app Electron do pacote "opencode").
+# Pode ser sobrescrito: OPENCODE_DESKTOP_BIN=/caminho/ai.opencode ligar_opencode_charger desktop
+if [[ -z "${OPENCODE_DESKTOP_BIN:-}" ]]; then
+  OPENCODE_DESKTOP_BIN="$(command -v ai.opencode 2>/dev/null || command -v opencode-desktop 2>/dev/null || true)"
+  if [[ -z "$OPENCODE_DESKTOP_BIN" ]]; then
+    for candidate in /opt/OpenCode/ai.opencode /usr/bin/ai.opencode; do
+      if [[ -x "$candidate" ]]; then
+        OPENCODE_DESKTOP_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+fi
+
 # ---- Isolamento (network namespace) ----
 # Tudo roda dentro desse namespace: só processos iniciados nele usam a VPN,
 # o resto do sistema (DNS, rotas, outros serviços) não é afetado
@@ -55,8 +73,46 @@ NETNS_NS_IP="10.200.200.2/24"
 NETNS_GATEWAY="10.200.200.1"
 # Roda um comando dentro do namespace (como root - openvpn/ip precisam)
 ns_exec() { sudo ip netns exec "$NETNS_NAME" "$@"; }
-# Roda um comando dentro do namespace, mas como o usuário normal (não root)
-ns_exec_user() { sudo ip netns exec "$NETNS_NAME" runuser -u "$USER" -- "$@"; }
+
+# O "sudo" descarta quase todo o ambiente (env_reset). Pra apps gráficos
+# (OpenCode Desktop/Electron) isso significa ficar sem DISPLAY/XAUTHORITY/
+# DBUS e não abrir janela nenhuma. Montamos a lista de variáveis aqui e
+# repassamos explicitamente com "env" dentro do namespace.
+NS_ENV=()
+build_ns_env() {
+  NS_ENV=(
+    "HOME=$HOME"
+    "USER=$RUN_USER"
+    "LOGNAME=$RUN_USER"
+    "SHELL=${SHELL:-/bin/bash}"
+    "PATH=$PATH"
+    "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u "$RUN_USER")}"
+    "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}"
+    "XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}"
+    "XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}"
+    "XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}"
+  )
+  local var
+  for var in DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+             XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP \
+             TERM COLORTERM LANG LC_ALL; do
+    if [[ -n "${!var:-}" ]]; then
+      NS_ENV+=("$var=${!var}")
+    fi
+  done
+}
+build_ns_env
+
+# Roda um comando dentro do namespace, mas como o usuário normal (não root),
+# levando junto as variáveis de sessão gráfica (display, D-Bus, XDG...)
+ns_exec_user() { sudo ip netns exec "$NETNS_NAME" runuser -u "$RUN_USER" -- env "${NS_ENV[@]}" "$@"; }
+
+# Detecta uma instância do OpenCode Desktop já aberta (fora da VPN).
+# O app usa instância única: sem isso, o processo novo sai na hora e a
+# janela reaproveitada continua rodando fora da VPN.
+desktop_running() {
+  pgrep -x ai.opencode >/dev/null 2>&1 || pgrep -f '/opt/OpenCode/ai.opencode' >/dev/null 2>&1
+}
 
 # =============================================================================
 #  UTILITÁRIOS
@@ -99,6 +155,15 @@ get_ip() {
 }
 
 cleanup() {
+  # Encerra o OpenCode Desktop se foi iniciado por nós e ainda está rodando
+  # (roda como usuário normal, então "kill" simples já basta)
+  if [[ -f "$DESKTOP_PID_FILE" ]]; then
+    local dpid
+    dpid=$(<"$DESKTOP_PID_FILE")
+    [[ -n "$dpid" ]] && kill "$dpid" 2>/dev/null || true
+    rm -f "$DESKTOP_PID_FILE"
+  fi
+
   # Mata VPN se estiver rodando (openvpn roda como root via sudo, precisa de sudo pra matar)
   if [[ -f "$VPN_PID_FILE" ]]; then
     local pid
@@ -658,7 +723,8 @@ cmd_setup() {
   log "Setup concluído!"
   echo
   echo "  Próximos passos:"
-  echo "    ligar_opencode_charger          # Inicia com rotação automática"
+  echo "    ligar_opencode_charger          # Inicia com rotação automática (shell isolado)"
+  echo "    ligar_opencode_charger desktop  # VPN + OpenCode Desktop (app Electron)"
   echo "    ligar_opencode_charger vpn      # Apenas conecta VPN (sem OpenCode)"
   echo "    ligar_opencode_charger ip       # Mostra IP atual"
   echo "    ligar_opencode_charger list     # Lista VPNs disponíveis"
@@ -712,14 +778,9 @@ cmd_vpn_only() {
   fi
 }
 
-cmd_main() {
-  banner
-  echo "  🚀 Modo Plug-and-Play: VPN + OpenCode"
-  echo
-
-  reset_used
-
-  # Loop principal: tenta VPNs até uma funcionar com OpenCode
+# Conecta VPNs até achar uma que também passe no teste "Olá" do OpenCode.
+# Retorna 0 com a VPN ativa/validada, ou 1 se nenhuma serve.
+gate_connect() {
   while true; do
     local next_vpn
     next_vpn=$(get_next_vpn) || true
@@ -751,15 +812,6 @@ cmd_main() {
     case "$opencode_rc" in
       0)
         log "OpenCode respondendo! 🎉"
-        echo
-        log "Abrindo shell isolado — só este terminal usa essa VPN"
-        echo "    Digite 'exit' para encerrar e desconectar"
-        echo
-
-        ns_exec_user bash -l || true
-
-        disconnect_vpn
-        log "Sessão finalizada, VPN removida"
         return 0
         ;;
       1)
@@ -775,6 +827,82 @@ cmd_main() {
         ;;
     esac
   done
+}
+
+cmd_main() {
+  banner
+  echo "  🚀 Modo Plug-and-Play: VPN + OpenCode (CLI)"
+  echo
+
+  reset_used
+  gate_connect || return 1
+
+  echo
+  log "Abrindo shell isolado — só este terminal usa essa VPN"
+  echo "    Digite 'exit' para encerrar e desconectar"
+  echo "    Aqui dentro você pode rodar 'opencode' ou o Desktop ('ai.opencode')"
+  echo
+
+  ns_exec_user bash -l || true
+
+  disconnect_vpn
+  log "Sessão finalizada, VPN removida"
+  return 0
+}
+
+# Abre o OpenCode Desktop (Electron) dentro do mesmo namespace/VPN do gate.
+# Aceita argumentos extras do app, ex:
+#   ligar_opencode_charger desktop --user-data-dir=/outro/perfil
+#   ligar_opencode_charger desktop --no-sandbox
+cmd_desktop() {
+  banner
+  echo "  🖥  Modo Desktop: VPN + OpenCode Desktop"
+  echo
+
+  if [[ -z "${OPENCODE_DESKTOP_BIN:-}" || ! -x "$OPENCODE_DESKTOP_BIN" ]]; then
+    err "OpenCode Desktop não encontrado"
+    echo "  Instale o pacote desktop (binário 'ai.opencode') ou aponte o caminho:"
+    echo "    OPENCODE_DESKTOP_BIN=/caminho/ai.opencode ligar_opencode_charger desktop"
+    return 1
+  fi
+
+  # Uma instância fora da VPN + instância única = janela antiga reaproveitada.
+  # Quem passa --user-data-dir usa um perfil separado e pode rodar em paralelo.
+  if desktop_running && [[ "$*" != *--user-data-dir* ]]; then
+    err "Já existe uma instância do OpenCode Desktop aberta"
+    echo "  O app usa instância única: sem fechar a atual, o processo novo sai"
+    echo "  na hora e a janela reaproveitada continua fora da VPN."
+    echo
+    echo "  Feche o OpenCode Desktop e rode de novo, ou use um perfil separado:"
+    echo "    ligar_opencode_charger desktop --user-data-dir=\"\$HOME/.config/ai.opencode.desktop-vpn\""
+    return 1
+  fi
+
+  reset_used
+  gate_connect || return 1
+
+  echo
+  log "Abrindo OpenCode Desktop dentro da VPN ($OPENCODE_DESKTOP_BIN)..."
+  echo "    O app e o servidor embutido do OpenCode usam só a rede do namespace."
+  echo "    Feche a janela (ou Ctrl+C aqui) para desconectar a VPN."
+  echo
+
+  # Ctrl+C/Ctrl+Z no terminal: derruba o app + VPN em vez de deixar órfãos
+  trap 'cleanup; exit 130' INT TERM
+  rm -f "$DESKTOP_PID_FILE"
+
+  # O "sh" grava o próprio PID (que vira o PID do app via exec) pra o cleanup
+  # conseguir encerrá-lo caso o terminal seja interrompido. Roda em background
+  # pra o "wait" ser interrompível e o trap de Ctrl+C agir na hora.
+  ns_exec_user sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$DESKTOP_PID_FILE" "$OPENCODE_DESKTOP_BIN" "$@" &
+  local launcher_pid=$!
+  wait "$launcher_pid" || true
+
+  trap - INT TERM
+  rm -f "$DESKTOP_PID_FILE"
+  disconnect_vpn
+  log "OpenCode Desktop fechado, VPN desconectada"
+  return 0
 }
 
 cmd_ip() {
@@ -888,18 +1016,28 @@ cmd_status() {
   if [[ -f "$VPN_STATUS_FILE" ]]; then
     local vpn_name ip
     vpn_name=$(<"$VPN_STATUS_FILE")
-    ip=$(<"$CACHE_DIR/current-ip.txt" 2>/dev/null || echo "N/A")
-    log "VPN ativa: $vpn_name (IP: $ip)"
+    if [[ -f "$CACHE_DIR/current-ip.txt" ]]; then
+      ip=$(<"$CACHE_DIR/current-ip.txt")
+    else
+      ip="N/A"
+    fi
+    log "VPN ativa: $vpn_name (IP: ${ip:-N/A})"
   else
     warn "VPN: Inativa"
   fi
 
+  # OpenCode Desktop
+  if desktop_running; then
+    log "OpenCode Desktop: aberto"
+  else
+    warn "OpenCode Desktop: fechado"
+  fi
 
   # Contadores
   local total burned used
   total=$(count_vpns)
-  burned=$(wc -l < "$BURNED_VPNS_FILE" 2>/dev/null || echo 0)
-  used=$(wc -l < "$USED_VPNS_FILE" 2>/dev/null || echo 0)
+  if [[ -f "$BURNED_VPNS_FILE" ]]; then burned=$(wc -l < "$BURNED_VPNS_FILE"); else burned=0; fi
+  if [[ -f "$USED_VPNS_FILE" ]]; then used=$(wc -l < "$USED_VPNS_FILE"); else used=0; fi
 
   echo
   echo "  VPNs total: $total | Queimadas: $burned | Usadas nesta sessão: $used"
@@ -911,6 +1049,8 @@ cmd_help() {
   echo
   echo "  Comandos:"
   echo "    (sem args)    🚀 Conecta VPN, testa OpenCode e abre um shell isolado"
+  echo "    desktop       🖥  Conecta VPN, testa OpenCode e abre o OpenCode Desktop"
+  echo "                  (aceita args do app: --user-data-dir=... --no-sandbox ...)"
   echo "    vpn           🌐 Conecta VPN isolada e abre um shell (só esse terminal usa a VPN)"
   echo "    ip            🌍 Mostra IP atual (com e sem VPN)"
   echo "    list          📋 Lista VPNs disponíveis e status"
@@ -928,6 +1068,12 @@ cmd_help() {
   echo "    Toda VPN roda dentro do network namespace '$NETNS_NAME' (criado no setup)."
   echo "    Só o OpenVPN e o OpenCode iniciados por este script usam essa rede —"
   echo "    o resto do sistema (outras VPNs, Docker, Tailscale, DNS) não é afetado."
+  echo
+  echo "  OpenCode Desktop:"
+  echo "    Rode 'ligar_opencode_charger desktop'. Ele usa o binário 'ai.opencode'"
+  echo "    (pacote desktop) dentro do mesmo namespace/VPN. DISPLAY, Wayland,"
+  echo "    XAUTHORITY e D-Bus são repassados pro app abrir a janela normalmente."
+  echo "    Feche qualquer instância aberta antes (o app é instância única)."
   echo
   echo "  Fluxo principal (sem args):"
   echo "    1. Lê próxima VPN não queimada/não usada"
@@ -954,9 +1100,11 @@ cmd_version() {
 
 main() {
   local cmd="${1:-main}"
+  if (( $# > 0 )); then shift; fi
 
   case "$cmd" in
     vpn)        cmd_vpn_only || exit 1 ;;
+    desktop|gui) cmd_desktop "$@" || exit 1 ;;
     ip)         cmd_ip ;;
     list)       cmd_list ;;
     reset)      cmd_reset ;;
