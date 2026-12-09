@@ -37,6 +37,12 @@ VPN_TEST_TIMEOUT=10
 HELLO_MESSAGE="Olá"
 OPENCODE_TEST_TIMEOUT=15
 
+# Caminho absoluto do opencode, resolvido aqui (PATH normal do usuário).
+# "sudo" reseta o PATH pros diretórios padrão do sistema, então "opencode"
+# puro não é achado dentro do namespace (ele costuma ficar em ~/.opencode/bin
+# ou ~/.local/bin, que sudo não inclui)
+OPENCODE_BIN="$(command -v opencode 2>/dev/null || echo opencode)"
+
 # ---- Isolamento (network namespace) ----
 # Tudo roda dentro desse namespace: só processos iniciados nele usam a VPN,
 # o resto do sistema (DNS, rotas, outros serviços) não é afetado
@@ -499,7 +505,7 @@ test_opencode() {
   local timeout="${1:-$OPENCODE_TEST_TIMEOUT}"
 
   local output
-  output=$(ns_exec_user timeout "$timeout" opencode run "$HELLO_MESSAGE" 2>&1) || true
+  output=$(ns_exec_user timeout "$timeout" "$OPENCODE_BIN" run "$HELLO_MESSAGE" 2>&1) || true
 
   echo "  --- Resposta do OpenCode ---" >&2
   echo "$output" >&2
