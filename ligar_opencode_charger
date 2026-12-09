@@ -322,11 +322,11 @@ test_vpn() {
     return 1
   fi
 
-  # Aguarda conexão estabelecer
+  # Aguarda conexão estabelecer (aceita qualquer tun*)
   step 2 3 "Aguardando conexão VPN..."
   local connected=false
   for i in {1..30}; do
-    if ip route show | grep -q "tun0"; then
+    if ip link show | grep -q "^[0-9]*: tun"; then
       connected=true
       break
     fi
@@ -334,7 +334,7 @@ test_vpn() {
   done
 
   if [[ "$connected" != true ]]; then
-    err "VPN não conectou (tun0 não apareceu)"
+    err "VPN não conectou (nenhuma interface tun* apareceu)"
     kill "$vpn_pid" 2>/dev/null || true
     if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
@@ -344,7 +344,7 @@ test_vpn() {
     return 1
   fi
 
-  log "VPN conectada (tun0 ativo)"
+  log "VPN conectada (interface tun ativa)"
 
   # Testa IP
   step 3 3 "Testando IP via VPN..."
@@ -434,8 +434,8 @@ watchdog() {
   while true; do
     sleep "$WATCHDOG_INTERVAL"
 
-    # Verifica se VPN ainda está conectada
-    if ! ip route show | grep -q "tun0"; then
+    # Verifica se VPN ainda está conectada (qualquer tun*)
+    if ! ip link show | grep -q "^[0-9]*: tun"; then
       warn "VPN caiu! Tentando reconectar..."
       if (( restarts >= MAX_RESTARTS )); then
         err "Máximo de restarts atingido ($MAX_RESTARTS)"
@@ -654,7 +654,7 @@ cmd_vpn_only() {
     # Mantém rodando até Ctrl+C
     while true; do
       sleep 60
-      if ! ip route show | grep -q "tun0"; then
+      if ! ip link show | grep -q "^[0-9]*: tun"; then
         warn "VPN caiu, tentando reconectar..."
         if ! rotate_vpn; then
           err "Sem mais VPNs disponíveis"
