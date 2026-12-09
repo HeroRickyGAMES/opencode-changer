@@ -83,6 +83,14 @@ cleanup() {
   # Mata qualquer openvpn órfão nosso
   pkill -f "opencode-charger" 2>/dev/null || true
 
+  # Remove interfaces tun órfãs (tun0, tun1, etc.)
+  for tun in /sys/class/net/tun*; do
+    [[ -e "$tun" ]] || continue
+    local tun_name
+    tun_name=$(basename "$tun")
+    sudo ip link delete "$tun_name" 2>/dev/null || true
+  done
+
   # Restaura resolv.conf se necessário
   restore_dns
 }
