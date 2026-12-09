@@ -419,10 +419,13 @@ test_vpn() {
   # que background &). --daemon faz openvpn forkar corretamente e o
   # processo filho continua. --writepid faz openvpn escrever seu próprio
   # PID no arquivo (precisa permissão)
+  # Guardado com "|| true": o lançador do --daemon pode sair com código
+  # != 0 só por causa do fork/daemonize, sem significar falha de verdade
+  # (quem decide se funcionou é o kill -0 no PID logo abaixo)
   ns_exec openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
     --log-append "$CACHE_DIR/vpn.log" \
     --daemon \
-    --writepid "$VPN_PID_FILE" 2>&1
+    --writepid "$VPN_PID_FILE" 2>&1 || true
 
   # Aguarda o daemonizar e criação do PID file
   sleep 3
