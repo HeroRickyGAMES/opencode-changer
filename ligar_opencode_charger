@@ -6,7 +6,7 @@
 #  Plug-and-play: ativa VPN ao iniciar, limpa ao sair
 # =============================================================================
 set -eEuo pipefail
-trap 'cleanup; echo >&2; echo "  ✗ Erro inesperado. Execute: ./ligar_opencode_charger setup" >&2' ERR
+trap 'rc=$?; cleanup; echo >&2; echo "  ✗ Erro inesperado (código $rc) na linha $LINENO:" >&2; echo "    $BASH_COMMAND" >&2' ERR
 
 VERSION="2.0.0"
 
