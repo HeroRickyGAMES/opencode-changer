@@ -54,10 +54,10 @@ Baixe os arquivos `.ovpn` (OpenVPN). O VPNBOOK oferece vários servidores:
 
 ```bash
 # O script cria automaticamente, mas você pode criar manualmente:
-mkdir -p ~/.config/opencode-charger/vpn-configs/
+mkdir -p configs/
 
 # Copie seus arquivos .ovpn para lá:
-cp /path/to/VPNBook-*.ovpn ~/.config/opencode-charger/vpn-configs/
+cp /path/to/VPNBook-*.ovpn configs/
 ```
 
 Ou use o comando `setup` que mostra o caminho exato:
@@ -104,11 +104,13 @@ echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn" | sudo tee /etc/sudoers.d/ope
 ## 📁 Estrutura de Arquivos
 
 ```
-~/.config/opencode-charger/
-├── vpn-configs/          # SUAS VPNs .ovpn (configure aqui)
+opencode-changer/
+├── configs/              # SUAS VPNs .ovpn (coloque aqui)
 │   ├── VPNBook-Euro1.ovpn
 │   ├── VPNBook-US1.ovpn
 │   └── ...
+├── ligar_opencode_charger
+└── README.md
 
 ~/.cache/opencode-charger/
 ├── vpn-status.txt        # VPN ativa atual
@@ -148,7 +150,7 @@ curl -fsSL https://opencode.ai/install | bash
 ## 🔄 Como funciona a rotação de VPNs
 
 ### Pool de VPNs
-- Você coloca quantos `.ovpn` quiser em `~/.config/opencode-charger/vpn-configs/`
+- Você coloca quantos `.ovpn` quiser em `configs/`
 - O script usa **uma por vez**, em ordem alfabética
 
 ### VPNs "Queimadas" (burned)
@@ -177,7 +179,7 @@ Limpa `used-vpns.txt` E `burned-vpns.txt` — volta ao estado inicial.
 # → Mostra onde colocar .ovpn, verifica deps, testa sudo
 
 # 2. Baixe VPNs do VPNBOOK e coloque na pasta indicada
-#    ~/.config/opencode-charger/vpn-configs/
+#    configs/
 
 # 3. Rode!
 ./ligar_opencode_charger

@@ -19,15 +19,15 @@ fi
 R="\033[31m" G="\033[32m" Y="\033[33m" C="\033[36m" B="\033[1m" N="\033[0m"
 
 # ---- Diretórios ----
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode-charger"
-VPN_CONFIG_DIR="$CONFIG_DIR/vpn-configs"
+VPN_CONFIG_DIR="$SCRIPT_DIR/configs"
 VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
 VPN_PID_FILE="/tmp/opencode-charger-vpn.pid"
 OPENCODE_PID_FILE="/tmp/opencode-charger-opencode.pid"
 USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
 BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
-mkdir -p "$CACHE_DIR" "$CONFIG_DIR" "$VPN_CONFIG_DIR"
+mkdir -p "$CACHE_DIR" "$VPN_CONFIG_DIR"
 
 # ---- Config ----
 VPN_CONNECT_TIMEOUT=30
@@ -417,7 +417,8 @@ cmd_setup() {
     echo "  📥 Como adicionar VPNs do VPNBOOK:"
     echo "  1. Acesse: https://www.vpnbook.com/freevpn"
     echo "  2. Baixe os arquivos .ovpn (OpenVPN)"
-    echo "  3. Coloque em: $VPN_CONFIG_DIR/"
+    echo "  3. Coloque na pasta configs/ do projeto:"
+    echo "     $VPN_CONFIG_DIR/"
     echo "  4. Rode este setup novamente"
     echo
     echo "  Exemplo:"
@@ -741,9 +742,8 @@ cmd_help() {
   echo "    version       📦 Versão"
   echo
   echo "  Diretórios:"
-  echo "    VPN configs:  $VPN_CONFIG_DIR/"
+  echo "    VPN configs:  $VPN_CONFIG_DIR/  (pasta configs/ na raiz do projeto)"
   echo "    Cache:        $CACHE_DIR/"
-  echo "    Config:       $CONFIG_DIR/"
   echo
   echo "  Fluxo principal:"
   echo "    1. Lê próxima VPN não queimada/não usada"
@@ -756,7 +756,8 @@ cmd_help() {
   echo
   echo "  VPNBOOK:"
   echo "    Baixe .ovpn de https://www.vpnbook.com/freevpn"
-  echo "    Coloque em $VPN_CONFIG_DIR/"
+  echo "    Coloque na pasta configs/ do projeto:"
+  echo "    $VPN_CONFIG_DIR/"
 }
 
 cmd_version() {
