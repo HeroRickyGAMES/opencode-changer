@@ -273,7 +273,7 @@ test_vpn() {
     # Mostra log para debug
     if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      tail -20 $CACHE_DIR/vpn.log
+      sudo tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
@@ -295,7 +295,7 @@ test_vpn() {
     kill "$vpn_pid" 2>/dev/null || true
     if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      tail -20 $CACHE_DIR/vpn.log
+      sudo tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
