@@ -255,6 +255,14 @@ test_vpn() {
 
   step 1 3 "Conectando VPN: $vpn_name"
 
+  # Limpa interfaces tun órfãs ANTES de conectar
+  for tun in /sys/class/net/tun*; do
+    [[ -e "$tun" ]] || continue
+    local tun_name
+    tun_name=$(basename "$tun")
+    sudo ip link delete "$tun_name" 2>/dev/null || true
+  done
+
   # Backup do resolv.conf
   cp /etc/resolv.conf /tmp/opencode-charger-resolv.conf.backup 2>/dev/null || true
 
