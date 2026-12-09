@@ -851,13 +851,23 @@ cmd_list() {
 
 cmd_reset() {
   banner
-  echo "  🔄 Resetando histórico de VPNs"
+  echo "  🔄 Resetando histórico de VPNs e namespace de rede"
   echo
 
   rm -f "$USED_VPNS_FILE" "$BURNED_VPNS_FILE"
-
   log "Histórico de VPNs usadas limpo"
   log "Lista de VPNs queimadas limpa"
+
+  # Derruba o namespace/veth pra forçar recriação do zero no próximo uso
+  # (evita reaproveitar uma configuração de rede antiga/parcial)
+  if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
+    sudo ip netns del "$NETNS_NAME" 2>/dev/null || true
+    log "Namespace $NETNS_NAME removido (será recriado do zero)"
+  fi
+  if ip link show "$NETNS_VETH_HOST" &>/dev/null; then
+    sudo ip link del "$NETNS_VETH_HOST" 2>/dev/null || true
+  fi
+
   echo
   log "Pronto para nova sessão!"
 }
