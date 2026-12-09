@@ -411,20 +411,19 @@ test_vpn() {
   fi
 
   rm -f "$VPN_PID_FILE"
+  : > "$CACHE_DIR/vpn.log"
 
   # Conecta VPN dentro do namespace, em background via "&" do shell (não
-  # --daemon do openvpn). Testamos e --daemon dentro de "ip netns exec"
-  # falha ao abrir a interface TUN (fd inválido); em primeiro plano/"&"
-  # funciona normalmente.
+  # --daemon do openvpn). O redirecionamento ">>" é feito pelo PRÓPRIO
+  # shell (usuário normal, antes do sudo), não pelo openvpn - assim o
+  # arquivo de log é sempre criado e com o dono certo, mesmo se o
+  # openvpn falhar de cara.
   ns_exec openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
-    --log-append "$CACHE_DIR/vpn.log" > /dev/null 2>&1 &
+    < /dev/null >> "$CACHE_DIR/vpn.log" 2>&1 &
   local vpn_pid=$!
   echo "$vpn_pid" > "$VPN_PID_FILE"
 
   sleep 3
-
-  # Ajusta dono do log (openvpn roda como root)
-  sudo chown "$(id -u):$(id -g)" "$CACHE_DIR/vpn.log" 2>/dev/null || true
 
   # Verifica se o processo openvpn está rodando (roda como root, kill -0 precisa de sudo)
   if [[ -z "$vpn_pid" ]] || ! sudo kill -0 "$vpn_pid" 2>/dev/null; then
