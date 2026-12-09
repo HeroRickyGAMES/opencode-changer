@@ -1,0 +1,13 @@
+# Ignora arquivos de configuração VPN (podem conter credenciais)
+*.ovpn
+*.conf
+*.pem
+*.key
+*.crt
+*.auth
+credentials.txt
+auth.txt
+userpass.txt
+
+# Mantém o .gitignore
+!.gitignore

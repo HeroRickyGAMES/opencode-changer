@@ -172,6 +172,88 @@ get_next_vpn() {
   return 1
 }
 
+# Busca arquivo de credenciais para a VPN
+get_vpn_credentials() {
+  local vpn_config="$1"
+  local vpn_name
+  vpn_name=$(basename "$vpn_config" .ovpn)
+
+  # Tenta encontrar arquivo de credenciais na mesma pasta do .ovpn
+  local cred_file="${vpn_config%.ovpn}.auth"
+  if [[ -f "$cred_file" ]]; then
+    echo "$cred_file"
+    return 0
+  fi
+
+  # Tenta arquivo genérico na pasta configs
+  local config_dir
+  config_dir=$(dirname "$vpn_config")
+  cred_file="$config_dir/vpnbook-credentials.txt"
+  if [[ -f "$cred_file" ]]; then
+    echo "$cred_file"
+    return 0
+  fi
+
+  # Tenta no cache (criado pelo usuário na primeira vez)
+  cred_file="$CACHE_DIR/${vpn_name}.auth"
+  if [[ -f "$cred_file" ]]; then
+    echo "$cred_file"
+    return 0
+  fi
+
+  return 1
+}
+
+# Cria arquivo de credenciais se não existir
+ensure_vpn_credentials() {
+  local vpn_config="$1"
+  local vpn_name
+  vpn_name=$(basename "$vpn_config" .ovpn)
+
+  local cred_file
+  cred_file=$(get_vpn_credentials "$vpn_config")
+
+  if [[ -n "$cred_file" ]]; then
+    echo "$cred_file"
+    return 0
+  fi
+
+  # Não tem credenciais - cria no cache
+  cred_file="$CACHE_DIR/${vpn_name}.auth"
+
+  echo
+  warn "VPNBOOK requer autenticação (user: vpnbook)"
+  echo "  A senha muda periodicamente - veja https://www.vpnbook.com/freevpn"
+  echo
+
+  # Tenta ler senha do stdin (se pipe) ou pergunta
+  local password=""
+  if [[ ! -t 0 ]]; then
+    # Stdin não é terminal - tenta ler
+    read -r password
+  else
+    # Terminal interativo - pergunta
+    read -rsp "  Digite a senha do VPNBOOK: " password
+    echo
+  fi
+
+  if [[ -z "$password" ]]; then
+    err "Senha não fornecida"
+    return 1
+  fi
+
+  # Cria arquivo de credenciais (user: vpnbook, password: fornecida)
+  cat > "$cred_file" <<EOF
+vpnbook
+$password
+EOF
+  chmod 600 "$cred_file"
+
+  log "Credenciais salvas em $cred_file"
+  echo "$cred_file"
+  return 0
+}
+
 # Testa se VPN está funcionando (conecta e testa IP)
 test_vpn() {
   local vpn_config="$1"
@@ -183,8 +265,16 @@ test_vpn() {
   # Backup do resolv.conf
   cp /etc/resolv.conf /tmp/opencode-charger-resolv.conf.backup 2>/dev/null || true
 
-  # Conecta VPN em background
-  sudo openvpn --config "$vpn_config" --daemon --writepid "$VPN_PID_FILE" \
+  # Garante credenciais para VPNBOOK
+  local cred_file
+  cred_file=$(ensure_vpn_credentials "$vpn_config")
+  if [[ -z "$cred_file" ]]; then
+    return 1
+  fi
+
+  # Conecta VPN em background com credenciais
+  sudo openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
+    --daemon --writepid "$VPN_PID_FILE" \
     --log-append /tmp/opencode-charger-vpn.log 2>&1
 
   local vpn_pid
@@ -192,6 +282,12 @@ test_vpn() {
 
   if [[ -z "$vpn_pid" ]] || ! kill -0 "$vpn_pid" 2>/dev/null; then
     err "Falha ao iniciar OpenVPN"
+    # Mostra log para debug
+    if [[ -f /tmp/opencode-charger-vpn.log ]]; then
+      echo "  --- Log OpenVPN ---"
+      tail -20 /tmp/opencode-charger-vpn.log
+      echo "  -------------------"
+    fi
     return 1
   fi
 
@@ -209,6 +305,11 @@ test_vpn() {
   if [[ "$connected" != true ]]; then
     err "VPN não conectou (tun0 não apareceu)"
     kill "$vpn_pid" 2>/dev/null || true
+    if [[ -f /tmp/opencode-charger-vpn.log ]]; then
+      echo "  --- Log OpenVPN ---"
+      tail -20 /tmp/opencode-charger-vpn.log
+      echo "  -------------------"
+    fi
     return 1
   fi
 
