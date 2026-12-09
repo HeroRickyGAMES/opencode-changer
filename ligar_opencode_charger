@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
 VPN_CONFIG_DIR="$SCRIPT_DIR/configs"
 VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
-VPN_PID_FILE="/tmp/opencode-charger-vpn.pid"
+VPN_PID_FILE="$CACHE_DIR/vpn.pid"
 OPENCODE_PID_FILE="/tmp/opencode-charger-opencode.pid"
 USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
 BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
@@ -56,8 +56,25 @@ banner() {
 }
 
 get_ip() {
-  curl -s --max-time 5 --noproxy '*' "https://api.ipify.org?format=text" 2>/dev/null ||
-  curl -s --max-time 5 --noproxy '*' "https://ifconfig.me/ip" 2>/dev/null ||
+  # Tenta múltiplos serviços com timeout maior e retries
+  local services=(
+    "https://api.ipify.org?format=text"
+    "https://ifconfig.me/ip"
+    "https://icanhazip.com"
+    "https://ident.me"
+  )
+
+  for service in "${services[@]}"; do
+    for attempt in 1 2 3; do
+      local ip
+      ip=$(curl -s --max-time 10 --noproxy '*' "$service" 2>/dev/null | tr -d '\n\r ')
+      if [[ -n "$ip" && "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "$ip"
+        return 0
+      fi
+      sleep 1
+    done
+  done
   echo ""
 }
 
@@ -198,9 +215,9 @@ fetch_vpnbook_password() {
   local html
   html=$(curl -sL --max-time 10 "https://www.vpnbook.com/freevpn" 2>/dev/null) || return 1
 
-  # Extrai a senha (formato: Password: xxxxxxx)
+  # Extrai a senha do JSON-LD (formato: "Password: xxxxxxx")
   local password
-  password=$(echo "$html" | grep -oP 'Password:\s*\K\w+' | head -1)
+  password=$(echo "$html" | grep -oE '"Password: [a-zA-Z0-9]+"' | head -1 | sed 's/.*Password: //' | sed 's/"//')
 
   [[ -n "$password" ]] && echo "$password"
   return 0
@@ -271,6 +288,36 @@ get_vpn_credentials() {
   return 0
 }
 
+# Analisa o log do OpenVPN e mostra um diagnóstico curto e útil (em vez de
+# despejar o log cru, que no caso do erro de TUN repete a mesma linha ~20x)
+diagnose_vpn_log() {
+  local log_file="$1"
+  [[ -f "$log_file" ]] || return 0
+
+  if grep -q "File descriptor in bad state" "$log_file"; then
+    err "Falha ao abrir a interface TUN (fd inválido)"
+    echo "  Causas comuns:"
+    echo "    - Módulo tun não carregado: sudo modprobe tun"
+    echo "    - /dev/net/tun ausente ou sem permissão"
+    echo "    - Interface tun órfã de uma execução anterior (rode: ./ligar_opencode_charger reset)"
+  elif grep -qi "AUTH_FAILED" "$log_file"; then
+    err "Autenticação VPN falhou (usuário/senha incorretos)"
+    echo "  Verifique as credenciais em $VPN_CONFIG_DIR"
+  elif grep -qi "TLS Error\|TLS handshake failed" "$log_file"; then
+    err "Handshake TLS falhou (servidor VPN pode estar fora do ar)"
+    echo "  Tente outra configuração .ovpn do pool"
+  elif grep -qi "Permission denied" "$log_file"; then
+    err "Permissão negada ao iniciar openvpn"
+    echo "  Confira o NOPASSWD do sudoers (veja 'setup')"
+  else
+    # Diagnóstico desconhecido: mostra só as linhas únicas, sem repetição
+    err "OpenVPN falhou (motivo não identificado)"
+    echo "  --- Últimas linhas (sem repetições) ---"
+    tail -20 "$log_file" | uniq | tail -5
+    echo "  ----------------------------------------"
+  fi
+}
+
 # Testa se VPN está funcionando (conecta e testa IP)
 test_vpn() {
   local vpn_config="$1"
@@ -300,25 +347,35 @@ test_vpn() {
     fi
   fi
 
-  # Conecta VPN em background com credenciais
+  # Prepara PID file com permissões corretas ANTES de iniciar openvpn
+  # openvpn roda como root (via sudo) e precisa escrever no PID file
+  rm -f "$VPN_PID_FILE"
+  : > "$VPN_PID_FILE"
+  chmod 644 "$VPN_PID_FILE"
+
+  # Conecta VPN usando --daemon (mais robusto que background &)
+  # --daemon faz openvpn forkar corretamente e o processo filho continua
+  # --writepid faz openvpn escrever seu próprio PID no arquivo (precisa permissão)
   sudo openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
-    --daemon --writepid "$VPN_PID_FILE" \
-    --log-append $CACHE_DIR/vpn.log 2>&1
+    --log-append "$CACHE_DIR/vpn.log" \
+    --daemon \
+    --writepid "$VPN_PID_FILE" 2>&1
+
+  # Aguarda o daemonizar e criação do PID file
+  sleep 3
+
+  # Lê o PID que o openvpn escreveu (é o PID do processo openvpn, não do sudo)
+  local vpn_pid=""
+  if [[ -f "$VPN_PID_FILE" ]]; then
+    vpn_pid=$(<"$VPN_PID_FILE")
+  fi
 
   # Ajusta dono do log (openvpn roda como root)
-  sudo chown "$(id -u):$(id -g)" $CACHE_DIR/vpn.log 2>/dev/null || true
+  sudo chown "$(id -u):$(id -g)" "$CACHE_DIR/vpn.log" 2>/dev/null || true
 
-  local vpn_pid
-  vpn_pid=$(<"$VPN_PID_FILE" 2>/dev/null || echo "")
-
+  # Verifica se o processo openvpn está rodando
   if [[ -z "$vpn_pid" ]] || ! kill -0 "$vpn_pid" 2>/dev/null; then
-    err "Falha ao iniciar OpenVPN"
-    # Mostra log para debug
-    if [[ -f $CACHE_DIR/vpn.log ]]; then
-      echo "  --- Log OpenVPN ---"
-      tail -20 $CACHE_DIR/vpn.log
-      echo "  -------------------"
-    fi
+    diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
 
@@ -336,17 +393,18 @@ test_vpn() {
   if [[ "$connected" != true ]]; then
     err "VPN não conectou (nenhuma interface tun* apareceu)"
     kill "$vpn_pid" 2>/dev/null || true
-    if [[ -f $CACHE_DIR/vpn.log ]]; then
-      echo "  --- Log OpenVPN ---"
-      tail -20 $CACHE_DIR/vpn.log
-      echo "  -------------------"
-    fi
+    pkill -P "$vpn_pid" 2>/dev/null || true
+    diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
 
   log "VPN conectada (interface tun ativa)"
 
-  # Testa IP
+  # Aguarda rotas estabilizarem (VPNBOOK precisa ~5s após tun up)
+  log "Aguardando rotas VPN estabilizarem..."
+  sleep 5
+
+  # Testa IP com retries
   step 3 3 "Testando IP via VPN..."
   local ip
   ip=$(get_ip)
@@ -354,6 +412,7 @@ test_vpn() {
   if [[ -z "$ip" ]]; then
     err "Não conseguiu obter IP via VPN"
     kill "$vpn_pid" 2>/dev/null || true
+    pkill -P "$vpn_pid" 2>/dev/null || true
     return 1
   fi
 
