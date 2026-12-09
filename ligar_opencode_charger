@@ -111,7 +111,7 @@ cleanup() {
     while read -r tun_name; do
       [[ -n "$tun_name" ]] || continue
       ns_exec ip link delete "$tun_name" 2>/dev/null || true
-    done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun')
+    done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun' || true)
   fi
 }
 
@@ -280,8 +280,9 @@ fetch_vpnbook_password() {
   html=$(curl -sL --max-time 10 "https://www.vpnbook.com/freevpn" 2>/dev/null) || return 1
 
   # Extrai a senha do JSON-LD (formato: "Password: xxxxxxx")
+  # "|| true": se o grep não achar nada (site mudou o formato), não é erro fatal
   local password
-  password=$(echo "$html" | grep -oE '"Password: [a-zA-Z0-9]+"' | head -1 | sed 's/.*Password: //' | sed 's/"//')
+  password=$(echo "$html" | grep -oE '"Password: [a-zA-Z0-9]+"' | head -1 | sed 's/.*Password: //' | sed 's/"//') || true
 
   [[ -n "$password" ]] && echo "$password"
   return 0
@@ -397,7 +398,7 @@ test_vpn() {
   while read -r tun_name; do
     [[ -n "$tun_name" ]] || continue
     ns_exec ip link delete "$tun_name" 2>/dev/null || true
-  done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun')
+  done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun' || true)
 
   # Garante credenciais (VPNBOOK ou outras)
   local cred_file
