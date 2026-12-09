@@ -263,7 +263,7 @@ test_vpn() {
   # Conecta VPN em background com credenciais
   sudo openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
     --daemon --writepid "$VPN_PID_FILE" \
-    --log-append /tmp/opencode-charger-vpn.log 2>&1
+    --log-append $CACHE_DIR/vpn.log 2>&1
 
   local vpn_pid
   vpn_pid=$(<"$VPN_PID_FILE" 2>/dev/null || echo "")
@@ -271,9 +271,9 @@ test_vpn() {
   if [[ -z "$vpn_pid" ]] || ! kill -0 "$vpn_pid" 2>/dev/null; then
     err "Falha ao iniciar OpenVPN"
     # Mostra log para debug
-    if [[ -f /tmp/opencode-charger-vpn.log ]]; then
+    if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      tail -20 /tmp/opencode-charger-vpn.log
+      tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
@@ -293,9 +293,9 @@ test_vpn() {
   if [[ "$connected" != true ]]; then
     err "VPN não conectou (tun0 não apareceu)"
     kill "$vpn_pid" 2>/dev/null || true
-    if [[ -f /tmp/opencode-charger-vpn.log ]]; then
+    if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      tail -20 /tmp/opencode-charger-vpn.log
+      tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
