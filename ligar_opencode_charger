@@ -313,7 +313,7 @@ ensure_vpnbook_credentials() {
 
   # Tenta buscar senha atual do site
   local password
-  password=$(fetch_vpnbook_password)
+  password=$(fetch_vpnbook_password) || true
 
   if [[ -z "$password" ]]; then
     warn "Não conseguiu buscar senha do site (pode estar offline)"
@@ -412,7 +412,7 @@ test_vpn() {
 
   # Garante credenciais (VPNBOOK ou outras)
   local cred_file
-  cred_file=$(get_vpn_credentials "$vpn_config")
+  cred_file=$(get_vpn_credentials "$vpn_config") || true
   if [[ -z "$cred_file" ]]; then
     # Se não precisa auth (VPN sem auth) ou VPNBOOK sem credenciais
     if is_vpnbook_config "$vpn_config"; then
@@ -631,7 +631,7 @@ rotate_vpn() {
   disconnect_vpn
 
   local next_vpn
-  next_vpn=$(get_next_vpn)
+  next_vpn=$(get_next_vpn) || true
 
   if [[ -z "$next_vpn" ]]; then
     err "Todas as VPNs foram usadas ou queimadas!"
@@ -835,7 +835,7 @@ cmd_vpn_only() {
   reset_used
 
   local next_vpn
-  next_vpn=$(get_next_vpn)
+  next_vpn=$(get_next_vpn) || true
 
   if [[ -z "$next_vpn" ]]; then
     err "Nenhuma VPN disponível!"
@@ -884,11 +884,11 @@ cmd_main() {
   # Loop principal: tenta VPNs até uma funcionar com OpenCode
   while true; do
     local next_vpn
-    next_vpn=$(get_next_vpn)
+    next_vpn=$(get_next_vpn) || true
 
     if [[ -z "$next_vpn" ]]; then
       err "Todas as VPNs foram usadas ou queimadas!"
-      err "Execute './ligar_opencode_charger reset' para limpar histórico"
+      err "Execute 'ligar_opencode_charger reset' para limpar histórico"
       return 1
     fi
 
