@@ -1138,7 +1138,7 @@ main() {
   local cmd="${1:-main}"
 
   case "$cmd" in
-    vpn)        cmd_vpn_only ;;
+    vpn)        cmd_vpn_only || exit 1 ;;
     ip)         cmd_ip ;;
     list)       cmd_list ;;
     reset)      cmd_reset ;;
@@ -1146,7 +1146,7 @@ main() {
     setup)      cmd_setup ;;
     help|-h|--help) cmd_help ;;
     version|-v|--version) cmd_version ;;
-    main|go|run) cmd_main ;;
+    main|go|run) cmd_main || exit 1 ;;
     *)          err "Comando desconhecido: $cmd"; cmd_help; exit 1 ;;
   esac
 }
