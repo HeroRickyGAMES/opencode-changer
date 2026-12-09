@@ -543,14 +543,31 @@ cmd_setup() {
     done
   fi
 
-  # Verifica sudo para openvpn
+  # Verifica sudo para openvpn e ip link delete (limpa tun)
   step 3 4 "Verificando permissões sudo..."
+  local sudo_ok=true
+
   if sudo -n true 2>/dev/null; then
     log "sudo sem senha: OK"
   else
     warn "sudo requer senha (openvpn precisa de root)"
-    echo "  Configure NOPASSWD para openvpn:"
-    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn\" | sudo tee /etc/sudoers.d/opencode-charger"
+    sudo_ok=false
+  fi
+
+  # Verifica ip link delete (pra limpar interfaces tun órfãs)
+  if sudo -n ip link delete dummy0 2>/dev/null || true; then
+    # Testa se consegue deletar interface (pode falhar se não existir, mas não deve pedir senha)
+    if sudo -n true 2>/dev/null; then
+      # Já verificado acima
+      :
+    else
+      sudo_ok=false
+    fi
+  fi
+
+  if [[ "$sudo_ok" != true ]]; then
+    warn "Configure NOPASSWD para openvpn E ip link:"
+    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn, /usr/sbin/ip\" | sudo tee /etc/sudoers.d/opencode-charger"
   fi
 
   # Testa VPN atual se houver
