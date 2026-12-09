@@ -193,7 +193,20 @@ is_vpnbook_config() {
   return 1
 }
 
-# Garante credenciais VPNBOOK (arquivo global, pergunta uma vez)
+# Busca senha atual do VPNBOOK no site
+fetch_vpnbook_password() {
+  local html
+  html=$(curl -sL --max-time 10 "https://www.vpnbook.com/freevpn" 2>/dev/null) || return 1
+
+  # Extrai a senha (formato: Password: xxxxxxx)
+  local password
+  password=$(echo "$html" | grep -oP 'Password:\s*\K\w+' | head -1)
+
+  [[ -n "$password" ]] && echo "$password"
+  return 0
+}
+
+# Garante credenciais VPNBOOK (arquivo global, busca senha no site se não tem)
 ensure_vpnbook_credentials() {
   # Já tem arquivo global?
   if [[ -f "$VPNBOOK_CREDS_FILE" ]]; then
@@ -203,21 +216,32 @@ ensure_vpnbook_credentials() {
 
   echo
   warn "VPNBOOK detectado - requer autenticação (user: vpnbook)"
-  echo "  A senha muda semanalmente - veja https://www.vpnbook.com/freevpn"
-  echo "  (Essa senha vale para TODOS os servidores VPNBOOK do pool)"
+  echo "  Buscando senha atual em https://www.vpnbook.com/freevpn..."
   echo
 
-  local password=""
-  if [[ ! -t 0 ]]; then
-    read -r password
-  else
-    read -rsp "  Digite a senha atual do VPNBOOK: " password
-    echo
-  fi
+  # Tenta buscar senha atual do site
+  local password
+  password=$(fetch_vpnbook_password)
 
   if [[ -z "$password" ]]; then
-    err "Senha não fornecida"
-    return 1
+    warn "Não conseguiu buscar senha do site (pode estar offline)"
+    echo "  A senha muda semanalmente - veja https://www.vpnbook.com/freevpn"
+    echo
+
+    # Fallback: pergunta manual
+    if [[ ! -t 0 ]]; then
+      read -r password
+    else
+      read -rsp "  Digite a senha atual do VPNBOOK: " password
+      echo
+    fi
+
+    if [[ -z "$password" ]]; then
+      err "Senha não fornecida"
+      return 1
+    fi
+  else
+    log "Senha obtida do site: $password"
   fi
 
   # Salva arquivo global (user: vpnbook + senha)
