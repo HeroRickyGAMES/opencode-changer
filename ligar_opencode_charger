@@ -27,7 +27,6 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
 VPN_CONFIG_DIR="$SCRIPT_DIR/configs"
 VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
 VPN_PID_FILE="$CACHE_DIR/vpn.pid"
-OPENCODE_PID_FILE="/tmp/opencode-charger-opencode.pid"
 USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
 BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
 mkdir -p "$CACHE_DIR" "$VPN_CONFIG_DIR"
@@ -35,9 +34,6 @@ mkdir -p "$CACHE_DIR" "$VPN_CONFIG_DIR"
 # ---- Config ----
 VPN_CONNECT_TIMEOUT=30
 VPN_TEST_TIMEOUT=10
-WATCHDOG_INTERVAL=30
-MAX_RESTARTS=5
-AUTO_RESTART_DELAY=3
 HELLO_MESSAGE="Olá"
 OPENCODE_TEST_TIMEOUT=15
 
@@ -97,21 +93,13 @@ get_ip() {
 }
 
 cleanup() {
-  # Mata OpenCode se estiver rodando
-  if [[ -f "$OPENCODE_PID_FILE" ]]; then
-    local pid
-    pid=$(<"$OPENCODE_PID_FILE")
-    kill "$pid" 2>/dev/null || true
-    rm -f "$OPENCODE_PID_FILE"
-  fi
-
   # Mata VPN se estiver rodando (openvpn roda como root via sudo, precisa de sudo pra matar)
   if [[ -f "$VPN_PID_FILE" ]]; then
     local pid
     pid=$(<"$VPN_PID_FILE")
-    sudo -n kill "$pid" 2>/dev/null || true
+    sudo kill "$pid" 2>/dev/null || true
     # Mata também processos filhos do openvpn
-    sudo -n pkill -P "$pid" 2>/dev/null || true
+    sudo pkill -P "$pid" 2>/dev/null || true
     rm -f "$VPN_PID_FILE"
   fi
 
@@ -383,7 +371,7 @@ diagnose_vpn_log() {
     echo "  Tente outra configuração .ovpn do pool"
   elif grep -qi "Permission denied" "$log_file"; then
     err "Permissão negada ao iniciar openvpn"
-    echo "  Confira o NOPASSWD do sudoers (veja 'setup')"
+    echo "  Rode de novo e digite a senha de sudo quando pedir"
   else
     # Diagnóstico desconhecido: mostra só as linhas únicas, sem repetição
     err "OpenVPN falhou (motivo não identificado)"
@@ -448,7 +436,7 @@ test_vpn() {
   sudo chown "$(id -u):$(id -g)" "$CACHE_DIR/vpn.log" 2>/dev/null || true
 
   # Verifica se o processo openvpn está rodando (roda como root, kill -0 precisa de sudo)
-  if [[ -z "$vpn_pid" ]] || ! sudo -n kill -0 "$vpn_pid" 2>/dev/null; then
+  if [[ -z "$vpn_pid" ]] || ! sudo kill -0 "$vpn_pid" 2>/dev/null; then
     diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
@@ -466,8 +454,8 @@ test_vpn() {
 
   if [[ "$connected" != true ]]; then
     err "VPN não conectou (nenhuma interface tun* apareceu)"
-    sudo -n kill "$vpn_pid" 2>/dev/null || true
-    sudo -n pkill -P "$vpn_pid" 2>/dev/null || true
+    sudo kill "$vpn_pid" 2>/dev/null || true
+    sudo pkill -P "$vpn_pid" 2>/dev/null || true
     diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
@@ -485,8 +473,8 @@ test_vpn() {
 
   if [[ -z "$ip" ]]; then
     err "Não conseguiu obter IP via VPN"
-    sudo -n kill "$vpn_pid" 2>/dev/null || true
-    sudo -n pkill -P "$vpn_pid" 2>/dev/null || true
+    sudo kill "$vpn_pid" 2>/dev/null || true
+    sudo pkill -P "$vpn_pid" 2>/dev/null || true
     return 1
   fi
 
@@ -502,8 +490,8 @@ disconnect_vpn() {
   if [[ -f "$VPN_PID_FILE" ]]; then
     local pid
     pid=$(<"$VPN_PID_FILE")
-    sudo -n kill "$pid" 2>/dev/null || true
-    sudo -n pkill -P "$pid" 2>/dev/null || true
+    sudo kill "$pid" 2>/dev/null || true
+    sudo pkill -P "$pid" 2>/dev/null || true
     rm -f "$VPN_PID_FILE"
   fi
   rm -f "$VPN_STATUS_FILE" "$CACHE_DIR/current-ip.txt"
@@ -523,107 +511,6 @@ test_opencode() {
   fi
 
   return 1
-}
-
-# Inicia OpenCode dentro do namespace isolado (só ele usa a VPN)
-start_opencode() {
-  step 1 1 "Iniciando OpenCode..."
-
-  # Executa opencode em background, dentro do namespace, como o usuário normal
-  ns_exec_user opencode > /tmp/opencode-charger-opencode.log 2>&1 &
-  local pid=$!
-  echo "$pid" > "$OPENCODE_PID_FILE"
-
-  log "OpenCode iniciado (PID: $pid)"
-
-  # Aguarda um pouco para estabilizar
-  sleep 3
-
-  # Testa se está respondendo
-  if test_opencode; then
-    log "OpenCode respondendo corretamente"
-    return 0
-  else
-    err "OpenCode não respondeu ao teste"
-    sudo -n kill "$pid" 2>/dev/null || true
-    rm -f "$OPENCODE_PID_FILE"
-    return 1
-  fi
-}
-
-# Watchdog: monitora VPN e OpenCode
-watchdog() {
-  local restarts=0
-
-  while true; do
-    sleep "$WATCHDOG_INTERVAL"
-
-    # Verifica se VPN ainda está conectada (qualquer tun* dentro do namespace)
-    if ! ns_exec ip link show | grep -q "^[0-9]*: tun"; then
-      warn "VPN caiu! Tentando reconectar..."
-      if (( restarts >= MAX_RESTARTS )); then
-        err "Máximo de restarts atingido ($MAX_RESTARTS)"
-        break
-      fi
-
-      ((restarts++))
-      log "Restart #$restarts/$MAX_RESTARTS"
-
-      # Tenta próxima VPN
-      if rotate_vpn; then
-        if start_opencode; then
-          log "Restart bem-sucedido!"
-          continue
-        fi
-      fi
-
-      err "Falha no restart"
-      break
-    fi
-
-    # Verifica se OpenCode ainda está rodando (roda via sudo/netns, precisa de sudo)
-    if [[ -f "$OPENCODE_PID_FILE" ]]; then
-      local pid
-      pid=$(<"$OPENCODE_PID_FILE")
-      if ! sudo -n kill -0 "$pid" 2>/dev/null; then
-        warn "OpenCode morreu, reiniciando..."
-        if start_opencode; then
-          log "OpenCode reiniciado"
-        else
-          err "Falha ao reiniciar OpenCode"
-          break
-        fi
-      fi
-    fi
-  done
-}
-
-# Watchdog leve: só rotaciona a VPN se ela cair, sem gerenciar OpenCode
-# (usado pelo modo "vpn" - quando o usuário está num shell dentro do namespace)
-vpn_watchdog() {
-  local restarts=0
-
-  while true; do
-    sleep "$WATCHDOG_INTERVAL"
-
-    if ! ns_exec ip link show | grep -q "^[0-9]*: tun"; then
-      warn "VPN caiu! Tentando reconectar..."
-      if (( restarts >= MAX_RESTARTS )); then
-        err "Máximo de restarts atingido ($MAX_RESTARTS)"
-        break
-      fi
-
-      ((restarts++))
-      log "Restart #$restarts/$MAX_RESTARTS"
-
-      if rotate_vpn; then
-        log "Reconectado com sucesso"
-      else
-        err "Falha ao reconectar"
-        break
-      fi
-    fi
-  done
 }
 
 # Rotaciona para próxima VPN
@@ -753,37 +640,14 @@ cmd_setup() {
     done
   fi
 
-  # Verifica sudo para openvpn e ip link delete (limpa tun)
-  step 3 5 "Verificando permissões sudo..."
-  local sudo_ok=true
-
-  if sudo -n true 2>/dev/null; then
-    log "sudo sem senha: OK"
+  # Verifica sudo (openvpn/ip/iptables precisam de root - vai pedir senha
+  # normalmente quando necessário, sem configuração especial)
+  step 3 5 "Verificando sudo..."
+  if has sudo; then
+    log "sudo disponível (pede sua senha quando precisar conectar)"
   else
-    warn "sudo requer senha (openvpn precisa de root)"
-    sudo_ok=false
+    err "sudo não encontrado — necessário pra conectar a VPN"
   fi
-
-  # Verifica ip link delete (pra limpar interfaces tun órfãs)
-  if sudo -n ip link delete dummy0 2>/dev/null || true; then
-    # Testa se consegue deletar interface (pode falhar se não existir, mas não deve pedir senha)
-    if sudo -n true 2>/dev/null; then
-      # Já verificado acima
-      :
-    else
-      sudo_ok=false
-    fi
-  fi
-
-  if [[ "$sudo_ok" != true ]]; then
-    warn "Configure NOPASSWD para openvpn, ip e kill:"
-    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn, /usr/sbin/ip, /usr/bin/kill, /usr/bin/pkill\" | sudo tee /etc/sudoers.d/opencode-charger"
-  fi
-
-  # A criação do namespace isolado (1x só) usa iptables/sysctl, que não estão
-  # no NOPASSWD acima de propósito (uso raro) — pode pedir senha aqui mesmo
-  warn "A primeira conexão vai criar um namespace de rede isolado (iptables/sysctl)"
-  echo "    Isso pode pedir sua senha de sudo uma única vez"
 
   # Checa os arquivos de config e garante a senha (NÃO conecta - quem conecta
   # é './ligar_opencode_charger' e './ligar_opencode_charger vpn')
@@ -854,17 +718,12 @@ cmd_vpn_only() {
     log "VPN ativa! IP: $ip"
     echo
     log "Abrindo shell isolado — só este terminal usa essa VPN"
-    echo "    (o resto do sistema não é afetado; se a VPN cair, troca sozinho)"
+    echo "    (o resto do sistema não é afetado)"
     echo "    Digite 'exit' para encerrar e desconectar"
     echo
 
-    # Rotaciona em background se a VPN cair, sem afetar o shell do usuário
-    vpn_watchdog &
-    local watchdog_pid=$!
-
     ns_exec_user bash -l || true
 
-    kill "$watchdog_pid" 2>/dev/null || true
     disconnect_vpn
     log "Shell encerrado, VPN desconectada"
   else
@@ -876,7 +735,7 @@ cmd_vpn_only() {
 
 cmd_main() {
   banner
-  echo "  🚀 Modo Plug-and-Play: VPN + OpenCode + Watchdog"
+  echo "  🚀 Modo Plug-and-Play: VPN + OpenCode"
   echo
 
   reset_used
@@ -895,52 +754,36 @@ cmd_main() {
     local vpn_name
     vpn_name=$(basename "$next_vpn")
 
-    step 1 3 "Tentando VPN: $vpn_name"
+    step 1 2 "Tentando VPN: $vpn_name"
     mark_used "$vpn_name"
 
-    if test_vpn "$next_vpn"; then
-      log "VPN conectada com sucesso"
-
-      step 2 3 "Testando OpenCode via VPN..."
-      if start_opencode; then
-        log "OpenCode funcionando!"
-
-        step 3 3 "Iniciando watchdog (monitora a cada ${WATCHDOG_INTERVAL}s)..."
-        echo
-        log "🎉 Tudo pronto! OpenCode rodando com VPN rotativa"
-        echo "    Pressione Ctrl+C para sair e limpar tudo"
-        echo
-
-        # Inicia watchdog em background
-        watchdog &
-        local watchdog_pid=$!
-        echo "$watchdog_pid" > /tmp/opencode-charger-watchdog.pid
-
-        # Aguarda OpenCode terminar (ou Ctrl+C)
-        if [[ -f "$OPENCODE_PID_FILE" ]]; then
-          local opencode_pid
-          opencode_pid=$(<"$OPENCODE_PID_FILE")
-          wait "$opencode_pid" 2>/dev/null || true
-        fi
-
-        # Cleanup
-        kill "$watchdog_pid" 2>/dev/null || true
-        rm -f /tmp/opencode-charger-watchdog.pid
-        cleanup
-
-        log "Sessão finalizada, VPN removida"
-        return 0
-      else
-        err "OpenCode não funcionou com esta VPN"
-        mark_burned "$vpn_name"
-        disconnect_vpn
-        continue
-      fi
-    else
+    if ! test_vpn "$next_vpn"; then
       err "VPN $vpn_name falhou"
       mark_burned "$vpn_name"
       continue
     fi
+
+    log "VPN conectada com sucesso"
+
+    step 2 2 "Testando OpenCode via VPN..."
+    if ! test_opencode; then
+      err "OpenCode não respondeu com esta VPN (rate limit ou bloqueio?)"
+      mark_burned "$vpn_name"
+      disconnect_vpn
+      continue
+    fi
+
+    log "OpenCode respondendo! 🎉"
+    echo
+    log "Abrindo shell isolado — só este terminal usa essa VPN"
+    echo "    Digite 'exit' para encerrar e desconectar"
+    echo
+
+    ns_exec_user bash -l || true
+
+    disconnect_vpn
+    log "Sessão finalizada, VPN removida"
+    return 0
   done
 }
 
@@ -1051,31 +894,6 @@ cmd_status() {
     warn "VPN: Inativa"
   fi
 
-  # OpenCode
-  if [[ -f "$OPENCODE_PID_FILE" ]]; then
-    local pid
-    pid=$(<"$OPENCODE_PID_FILE")
-    if kill -0 "$pid" 2>/dev/null; then
-      log "OpenCode: Rodando (PID: $pid)"
-    else
-      warn "OpenCode: Processo morto (PID: $pid)"
-    fi
-  else
-    warn "OpenCode: Não iniciado"
-  fi
-
-  # Watchdog
-  if [[ -f /tmp/opencode-charger-watchdog.pid ]]; then
-    local pid
-    pid=$(</tmp/opencode-charger-watchdog.pid)
-    if kill -0 "$pid" 2>/dev/null; then
-      log "Watchdog: Ativo (PID: $pid)"
-    else
-      warn "Watchdog: Morto"
-    fi
-  else
-    warn "Watchdog: Inativo"
-  fi
 
   # Contadores
   local total burned used
@@ -1092,12 +910,12 @@ cmd_help() {
   echo "  Uso: ligar_opencode_charger [comando]   (depois do setup, roda de qualquer pasta)"
   echo
   echo "  Comandos:"
-  echo "    (sem args)    🚀 Modo principal: VPN + OpenCode + Watchdog"
+  echo "    (sem args)    🚀 Conecta VPN, testa OpenCode e abre um shell isolado"
   echo "    vpn           🌐 Conecta VPN isolada e abre um shell (só esse terminal usa a VPN)"
   echo "    ip            🌍 Mostra IP atual (com e sem VPN)"
   echo "    list          📋 Lista VPNs disponíveis e status"
   echo "    reset         🔄 Reseta VPNs usadas/queimadas"
-  echo "    status        📊 Status atual da VPN, OpenCode e Watchdog"
+  echo "    status        📊 Status atual da VPN"
   echo "    setup         ⚙️  Diagnóstico, configuração inicial e instalação global"
   echo "    help          📖 Esta ajuda"
   echo "    version       📦 Versão"
@@ -1111,14 +929,14 @@ cmd_help() {
   echo "    Só o OpenVPN e o OpenCode iniciados por este script usam essa rede —"
   echo "    o resto do sistema (outras VPNs, Docker, Tailscale, DNS) não é afetado."
   echo
-  echo "  Fluxo principal:"
+  echo "  Fluxo principal (sem args):"
   echo "    1. Lê próxima VPN não queimada/não usada"
-  echo "    2. Conecta via OpenVPN dentro do namespace isolado (precisa sudo)"
+  echo "    2. Conecta via OpenVPN dentro do namespace isolado (pede senha de sudo)"
   echo "    3. Testa IP e conectividade"
-  echo "    4. Inicia OpenCode e testa com 'Olá'"
-  echo "    5. Watchdog monitora a cada ${WATCHDOG_INTERVAL}s"
-  echo "    6. Se VPN cair → troca para próxima automaticamente"
-  echo "    7. Ao sair → desconecta VPN e limpa tudo (namespace fica pronto pro próximo uso)"
+  echo "    4. Testa OpenCode com 'Olá' — se falhar (rate limit/bloqueio), queima"
+  echo "       essa VPN e tenta a próxima"
+  echo "    5. Se funcionar, abre um shell nesse namespace pra você usar o OpenCode"
+  echo "    6. Ao sair do shell (exit) → desconecta a VPN"
   echo
   echo "  VPNBOOK:"
   echo "    Baixe .ovpn de https://www.vpnbook.com/freevpn"
