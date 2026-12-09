@@ -19,7 +19,10 @@ fi
 R="\033[31m" G="\033[32m" Y="\033[33m" C="\033[36m" B="\033[1m" N="\033[0m"
 
 # ---- Diretórios ----
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks (ex: quando instalado globalmente em ~/.local/bin) pra achar
+# a pasta configs/ de verdade, não a pasta do symlink
+SCRIPT_REAL_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_REAL_PATH")" && pwd)"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode-charger"
 VPN_CONFIG_DIR="$SCRIPT_DIR/configs"
 VPN_STATUS_FILE="$CACHE_DIR/vpn-status.txt"
@@ -37,6 +40,21 @@ MAX_RESTARTS=5
 AUTO_RESTART_DELAY=3
 HELLO_MESSAGE="Olá"
 OPENCODE_TEST_TIMEOUT=15
+
+# ---- Isolamento (network namespace) ----
+# Tudo roda dentro desse namespace: só processos iniciados nele usam a VPN,
+# o resto do sistema (DNS, rotas, outros serviços) não é afetado
+NETNS_NAME="opencharger"
+NETNS_VETH_HOST="veth-oc-host"
+NETNS_VETH_NS="veth-oc-ns"
+NETNS_SUBNET="10.200.200.0/24"
+NETNS_HOST_IP="10.200.200.1/24"
+NETNS_NS_IP="10.200.200.2/24"
+NETNS_GATEWAY="10.200.200.1"
+# Roda um comando dentro do namespace (como root - openvpn/ip precisam)
+ns_exec() { sudo ip netns exec "$NETNS_NAME" "$@"; }
+# Roda um comando dentro do namespace, mas como o usuário normal (não root)
+ns_exec_user() { sudo ip netns exec "$NETNS_NAME" runuser -u "$USER" -- "$@"; }
 
 # =============================================================================
 #  UTILITÁRIOS
@@ -87,37 +105,94 @@ cleanup() {
     rm -f "$OPENCODE_PID_FILE"
   fi
 
-  # Mata VPN se estiver rodando
+  # Mata VPN se estiver rodando (openvpn roda como root via sudo, precisa de sudo pra matar)
   if [[ -f "$VPN_PID_FILE" ]]; then
     local pid
     pid=$(<"$VPN_PID_FILE")
-    kill "$pid" 2>/dev/null || true
+    sudo -n kill "$pid" 2>/dev/null || true
     # Mata também processos filhos do openvpn
-    pkill -P "$pid" 2>/dev/null || true
+    sudo -n pkill -P "$pid" 2>/dev/null || true
     rm -f "$VPN_PID_FILE"
   fi
 
   # Mata qualquer openvpn órfão nosso
   pkill -f "opencode-charger" 2>/dev/null || true
 
-  # Remove interfaces tun órfãs (tun0, tun1, etc.)
-  for tun in /sys/class/net/tun*; do
-    [[ -e "$tun" ]] || continue
-    local tun_name
-    tun_name=$(basename "$tun")
-    sudo ip link delete "$tun_name" 2>/dev/null || true
-  done
-
-  # Restaura resolv.conf se necessário
-  restore_dns
+  # Remove interfaces tun órfãs de dentro do namespace (não afeta o host)
+  if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
+    while read -r tun_name; do
+      [[ -n "$tun_name" ]] || continue
+      ns_exec ip link delete "$tun_name" 2>/dev/null || true
+    done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun')
+  fi
 }
 
-restore_dns() {
-  # Tenta restaurar DNS original
-  if [[ -f "/tmp/opencode-charger-resolv.conf.backup" ]]; then
-    sudo cp /tmp/opencode-charger-resolv.conf.backup /etc/resolv.conf 2>/dev/null || true
-    rm -f /tmp/opencode-charger-resolv.conf.backup
+# =============================================================================
+#  NETWORK NAMESPACE (ISOLAMENTO)
+# =============================================================================
+#  Tudo relacionado a VPN roda dentro do namespace "$NETNS_NAME". Só processos
+#  iniciados nele (openvpn, opencode via ns_exec/ns_exec_user) veem essa rede;
+#  o resto do sistema (outras VPNs, Docker, Tailscale, DNS) não é afetado.
+
+# Garante que o namespace, veth pair e NAT existem (idempotente)
+ensure_netns() {
+  if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
+    return 0
   fi
+
+  log "Criando namespace de rede isolado ($NETNS_NAME)..."
+  sudo ip netns add "$NETNS_NAME"
+
+  sudo ip link add "$NETNS_VETH_HOST" type veth peer name "$NETNS_VETH_NS"
+  sudo ip link set "$NETNS_VETH_NS" netns "$NETNS_NAME"
+
+  sudo ip addr add "$NETNS_HOST_IP" dev "$NETNS_VETH_HOST"
+  sudo ip link set "$NETNS_VETH_HOST" up
+
+  ns_exec ip addr add "$NETNS_NS_IP" dev "$NETNS_VETH_NS"
+  ns_exec ip link set "$NETNS_VETH_NS" up
+  ns_exec ip link set lo up
+  ns_exec ip route add default via "$NETNS_GATEWAY"
+
+  # DNS exclusivo do namespace (não toca /etc/resolv.conf do host)
+  sudo mkdir -p "/etc/netns/$NETNS_NAME"
+  printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "/etc/netns/$NETNS_NAME/resolv.conf" >/dev/null
+
+  # NAT: deixa o namespace sair pra internet via a interface padrão do host
+  local main_iface
+  main_iface=$(ip route show default | awk '{print $5; exit}')
+  sudo sysctl -qw net.ipv4.ip_forward=1
+  sudo iptables -t nat -C POSTROUTING -s "$NETNS_SUBNET" -o "$main_iface" -j MASQUERADE 2>/dev/null \
+    || sudo iptables -t nat -A POSTROUTING -s "$NETNS_SUBNET" -o "$main_iface" -j MASQUERADE
+  sudo iptables -C FORWARD -i "$NETNS_VETH_HOST" -o "$main_iface" -j ACCEPT 2>/dev/null \
+    || sudo iptables -A FORWARD -i "$NETNS_VETH_HOST" -o "$main_iface" -j ACCEPT
+  sudo iptables -C FORWARD -i "$main_iface" -o "$NETNS_VETH_HOST" -j ACCEPT 2>/dev/null \
+    || sudo iptables -A FORWARD -i "$main_iface" -o "$NETNS_VETH_HOST" -j ACCEPT
+
+  log "Namespace $NETNS_NAME pronto (rede isolada, sem afetar o resto do sistema)"
+}
+
+# IP visto de dentro do namespace (pra confirmar que a VPN tá roteando)
+get_ip_in_netns() {
+  local services=(
+    "https://api.ipify.org?format=text"
+    "https://ifconfig.me/ip"
+    "https://icanhazip.com"
+    "https://ident.me"
+  )
+
+  for service in "${services[@]}"; do
+    for attempt in 1 2 3; do
+      local ip
+      ip=$(ns_exec curl -s --max-time 10 --noproxy '*' "$service" 2>/dev/null | tr -d '\n\r ')
+      if [[ -n "$ip" && "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "$ip"
+        return 0
+      fi
+      sleep 1
+    done
+  done
+  echo ""
 }
 
 # =============================================================================
@@ -326,16 +401,14 @@ test_vpn() {
 
   step 1 3 "Conectando VPN: $vpn_name"
 
-  # Limpa interfaces tun órfãs ANTES de conectar
-  for tun in /sys/class/net/tun*; do
-    [[ -e "$tun" ]] || continue
-    local tun_name
-    tun_name=$(basename "$tun")
-    sudo ip link delete "$tun_name" 2>/dev/null || true
-  done
+  # Garante que o namespace isolado existe
+  ensure_netns
 
-  # Backup do resolv.conf
-  cp /etc/resolv.conf /tmp/opencode-charger-resolv.conf.backup 2>/dev/null || true
+  # Limpa interfaces tun órfãs ANTES de conectar (dentro do namespace, não no host)
+  while read -r tun_name; do
+    [[ -n "$tun_name" ]] || continue
+    ns_exec ip link delete "$tun_name" 2>/dev/null || true
+  done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun')
 
   # Garante credenciais (VPNBOOK ou outras)
   local cred_file
@@ -353,10 +426,11 @@ test_vpn() {
   : > "$VPN_PID_FILE"
   chmod 644 "$VPN_PID_FILE"
 
-  # Conecta VPN usando --daemon (mais robusto que background &)
-  # --daemon faz openvpn forkar corretamente e o processo filho continua
-  # --writepid faz openvpn escrever seu próprio PID no arquivo (precisa permissão)
-  sudo openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
+  # Conecta VPN dentro do namespace isolado, usando --daemon (mais robusto
+  # que background &). --daemon faz openvpn forkar corretamente e o
+  # processo filho continua. --writepid faz openvpn escrever seu próprio
+  # PID no arquivo (precisa permissão)
+  ns_exec openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
     --log-append "$CACHE_DIR/vpn.log" \
     --daemon \
     --writepid "$VPN_PID_FILE" 2>&1
@@ -373,8 +447,8 @@ test_vpn() {
   # Ajusta dono do log (openvpn roda como root)
   sudo chown "$(id -u):$(id -g)" "$CACHE_DIR/vpn.log" 2>/dev/null || true
 
-  # Verifica se o processo openvpn está rodando
-  if [[ -z "$vpn_pid" ]] || ! kill -0 "$vpn_pid" 2>/dev/null; then
+  # Verifica se o processo openvpn está rodando (roda como root, kill -0 precisa de sudo)
+  if [[ -z "$vpn_pid" ]] || ! sudo -n kill -0 "$vpn_pid" 2>/dev/null; then
     diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
@@ -383,7 +457,7 @@ test_vpn() {
   step 2 3 "Aguardando conexão VPN..."
   local connected=false
   for i in {1..30}; do
-    if ip link show | grep -q "^[0-9]*: tun"; then
+    if ns_exec ip link show | grep -q "^[0-9]*: tun"; then
       connected=true
       break
     fi
@@ -392,8 +466,8 @@ test_vpn() {
 
   if [[ "$connected" != true ]]; then
     err "VPN não conectou (nenhuma interface tun* apareceu)"
-    kill "$vpn_pid" 2>/dev/null || true
-    pkill -P "$vpn_pid" 2>/dev/null || true
+    sudo -n kill "$vpn_pid" 2>/dev/null || true
+    sudo -n pkill -P "$vpn_pid" 2>/dev/null || true
     diagnose_vpn_log "$CACHE_DIR/vpn.log"
     return 1
   fi
@@ -404,15 +478,15 @@ test_vpn() {
   log "Aguardando rotas VPN estabilizarem..."
   sleep 5
 
-  # Testa IP com retries
+  # Testa IP com retries (visto de dentro do namespace, pra confirmar a VPN)
   step 3 3 "Testando IP via VPN..."
   local ip
-  ip=$(get_ip)
+  ip=$(get_ip_in_netns)
 
   if [[ -z "$ip" ]]; then
     err "Não conseguiu obter IP via VPN"
-    kill "$vpn_pid" 2>/dev/null || true
-    pkill -P "$vpn_pid" 2>/dev/null || true
+    sudo -n kill "$vpn_pid" 2>/dev/null || true
+    sudo -n pkill -P "$vpn_pid" 2>/dev/null || true
     return 1
   fi
 
@@ -428,11 +502,10 @@ disconnect_vpn() {
   if [[ -f "$VPN_PID_FILE" ]]; then
     local pid
     pid=$(<"$VPN_PID_FILE")
-    kill "$pid" 2>/dev/null || true
-    pkill -P "$pid" 2>/dev/null || true
+    sudo -n kill "$pid" 2>/dev/null || true
+    sudo -n pkill -P "$pid" 2>/dev/null || true
     rm -f "$VPN_PID_FILE"
   fi
-  restore_dns
   rm -f "$VPN_STATUS_FILE" "$CACHE_DIR/current-ip.txt"
 }
 
@@ -440,32 +513,24 @@ disconnect_vpn() {
 #  OPENCODE INTEGRATION
 # =============================================================================
 
-# Testa OpenCode enviando "Olá"
+# Testa OpenCode enviando "Olá" via "opencode run" (não-interativo, dentro do
+# namespace) - "opencode" puro abre uma TUI que não lê stdin via pipe
 test_opencode() {
   local timeout="${1:-$OPENCODE_TEST_TIMEOUT}"
 
-  # Cria um script de teste para o opencode
-  local test_script="/tmp/opencode-charger-test.sh"
-  cat > "$test_script" << 'EOF'
-#!/bin/bash
-echo "Olá" | timeout 10 opencode 2>&1 | head -20
-EOF
-  chmod +x "$test_script"
-
-  # Executa com timeout
-  if timeout "$timeout" bash "$test_script" 2>&1 | grep -q "Olá\|Hello\|Hi\|👋"; then
+  if ns_exec_user timeout "$timeout" opencode run "$HELLO_MESSAGE" 2>&1 | grep -qi "Olá\|Hello\|Hi\|👋"; then
     return 0
   fi
 
   return 1
 }
 
-# Inicia OpenCode
+# Inicia OpenCode dentro do namespace isolado (só ele usa a VPN)
 start_opencode() {
   step 1 1 "Iniciando OpenCode..."
 
-  # Executa opencode em background
-  opencode > /tmp/opencode-charger-opencode.log 2>&1 &
+  # Executa opencode em background, dentro do namespace, como o usuário normal
+  ns_exec_user opencode > /tmp/opencode-charger-opencode.log 2>&1 &
   local pid=$!
   echo "$pid" > "$OPENCODE_PID_FILE"
 
@@ -480,7 +545,7 @@ start_opencode() {
     return 0
   else
     err "OpenCode não respondeu ao teste"
-    kill "$pid" 2>/dev/null || true
+    sudo -n kill "$pid" 2>/dev/null || true
     rm -f "$OPENCODE_PID_FILE"
     return 1
   fi
@@ -493,8 +558,8 @@ watchdog() {
   while true; do
     sleep "$WATCHDOG_INTERVAL"
 
-    # Verifica se VPN ainda está conectada (qualquer tun*)
-    if ! ip link show | grep -q "^[0-9]*: tun"; then
+    # Verifica se VPN ainda está conectada (qualquer tun* dentro do namespace)
+    if ! ns_exec ip link show | grep -q "^[0-9]*: tun"; then
       warn "VPN caiu! Tentando reconectar..."
       if (( restarts >= MAX_RESTARTS )); then
         err "Máximo de restarts atingido ($MAX_RESTARTS)"
@@ -516,11 +581,11 @@ watchdog() {
       break
     fi
 
-    # Verifica se OpenCode ainda está rodando
+    # Verifica se OpenCode ainda está rodando (roda via sudo/netns, precisa de sudo)
     if [[ -f "$OPENCODE_PID_FILE" ]]; then
       local pid
       pid=$(<"$OPENCODE_PID_FILE")
-      if ! kill -0 "$pid" 2>/dev/null; then
+      if ! sudo -n kill -0 "$pid" 2>/dev/null; then
         warn "OpenCode morreu, reiniciando..."
         if start_opencode; then
           log "OpenCode reiniciado"
@@ -528,6 +593,34 @@ watchdog() {
           err "Falha ao reiniciar OpenCode"
           break
         fi
+      fi
+    fi
+  done
+}
+
+# Watchdog leve: só rotaciona a VPN se ela cair, sem gerenciar OpenCode
+# (usado pelo modo "vpn" - quando o usuário está num shell dentro do namespace)
+vpn_watchdog() {
+  local restarts=0
+
+  while true; do
+    sleep "$WATCHDOG_INTERVAL"
+
+    if ! ns_exec ip link show | grep -q "^[0-9]*: tun"; then
+      warn "VPN caiu! Tentando reconectar..."
+      if (( restarts >= MAX_RESTARTS )); then
+        err "Máximo de restarts atingido ($MAX_RESTARTS)"
+        break
+      fi
+
+      ((restarts++))
+      log "Restart #$restarts/$MAX_RESTARTS"
+
+      if rotate_vpn; then
+        log "Reconectado com sucesso"
+      else
+        err "Falha ao reconectar"
+        break
       fi
     fi
   done
@@ -565,13 +658,47 @@ rotate_vpn() {
 #  SETUP & CONFIGURATION
 # =============================================================================
 
+# Instala um symlink em ~/.local/bin pra poder rodar "ligar_opencode_charger"
+# de qualquer diretório, em vez de precisar do "./" e do caminho completo
+install_global() {
+  local bin_dir="$HOME/.local/bin"
+  local link_path="$bin_dir/ligar_opencode_charger"
+
+  mkdir -p "$bin_dir"
+
+  if [[ -L "$link_path" ]]; then
+    local current_target
+    current_target=$(readlink -f "$link_path")
+    if [[ "$current_target" == "$SCRIPT_REAL_PATH" ]]; then
+      log "Comando global já instalado: $link_path"
+    else
+      ln -sf "$SCRIPT_REAL_PATH" "$link_path"
+      log "Symlink atualizado: $link_path -> $SCRIPT_REAL_PATH"
+    fi
+  elif [[ -e "$link_path" ]]; then
+    warn "$link_path já existe e não é o symlink esperado, pulando instalação global"
+  else
+    ln -s "$SCRIPT_REAL_PATH" "$link_path"
+    log "Comando instalado: $link_path -> $SCRIPT_REAL_PATH"
+  fi
+
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *)
+      warn "$bin_dir não está no seu PATH"
+      echo "    Adicione ao seu ~/.bashrc ou ~/.zshrc:"
+      echo "      export PATH=\"\$HOME/.local/bin:\$PATH\""
+      ;;
+  esac
+}
+
 cmd_setup() {
   banner
   echo "  📋 Configuração do OpenCode Charger v$VERSION"
   echo
 
   # Verifica dependências
-  step 1 4 "Verificando dependências..."
+  step 1 5 "Verificando dependências..."
   local missing=()
 
   for cmd in openvpn curl opencode; do
@@ -598,7 +725,7 @@ cmd_setup() {
   fi
 
   # Verifica VPN configs
-  step 2 4 "Verificando configurações VPN..."
+  step 2 5 "Verificando configurações VPN..."
   local vpn_count
   vpn_count=$(count_vpns)
 
@@ -627,7 +754,7 @@ cmd_setup() {
   fi
 
   # Verifica sudo para openvpn e ip link delete (limpa tun)
-  step 3 4 "Verificando permissões sudo..."
+  step 3 5 "Verificando permissões sudo..."
   local sudo_ok=true
 
   if sudo -n true 2>/dev/null; then
@@ -649,33 +776,51 @@ cmd_setup() {
   fi
 
   if [[ "$sudo_ok" != true ]]; then
-    warn "Configure NOPASSWD para openvpn E ip link:"
-    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn, /usr/sbin/ip\" | sudo tee /etc/sudoers.d/opencode-charger"
+    warn "Configure NOPASSWD para openvpn, ip e kill:"
+    echo "    echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/openvpn, /usr/sbin/ip, /usr/bin/kill, /usr/bin/pkill\" | sudo tee /etc/sudoers.d/opencode-charger"
   fi
 
-  # Testa VPN atual se houver
-  step 4 4 "Testando VPN (se houver)..."
+  # A criação do namespace isolado (1x só) usa iptables/sysctl, que não estão
+  # no NOPASSWD acima de propósito (uso raro) — pode pedir senha aqui mesmo
+  warn "A primeira conexão vai criar um namespace de rede isolado (iptables/sysctl)"
+  echo "    Isso pode pedir sua senha de sudo uma única vez"
+
+  # Checa os arquivos de config e garante a senha (NÃO conecta - quem conecta
+  # é './ligar_opencode_charger' e './ligar_opencode_charger vpn')
+  step 4 5 "Verificando arquivos e credenciais..."
   if [[ $vpn_count -gt 0 ]]; then
-    local first_vpn
-    first_vpn=$(list_vpns | head -1)
-    if test_vpn "$first_vpn"; then
-      log "VPN de teste funcionando!"
-      disconnect_vpn
-    else
-      warn "VPN de teste falhou (pode ser normal se não tiver credenciais)"
-    fi
+    local vpn
+    while read -r vpn; do
+      local vpn_name
+      vpn_name=$(basename "$vpn")
+      if [[ ! -r "$vpn" ]]; then
+        err "$vpn_name: arquivo .ovpn não pode ser lido"
+        continue
+      fi
+      local cred_file
+      cred_file=$(get_vpn_credentials "$vpn") || true
+      if is_vpnbook_config "$vpn" && [[ -z "$cred_file" ]]; then
+        err "$vpn_name: não foi possível garantir a senha VPNBOOK"
+      else
+        log "$vpn_name: arquivo OK$([[ -n "$cred_file" ]] && echo ", credenciais OK")"
+      fi
+    done < <(list_vpns)
   fi
+
+  # Instala o comando globalmente (symlink em ~/.local/bin)
+  step 5 5 "Instalando comando global..."
+  install_global
 
   echo
   log "Setup concluído!"
   echo
   echo "  Próximos passos:"
-  echo "    ./ligar_opencode_charger          # Inicia com rotação automática"
-  echo "    ./ligar_opencode_charger vpn      # Apenas conecta VPN (sem OpenCode)"
-  echo "    ./ligar_opencode_charger ip       # Mostra IP atual"
-  echo "    ./ligar_opencode_charger list     # Lista VPNs disponíveis"
-  echo "    ./ligar_opencode_charger reset    # Reseta VPNs usadas/queimadas"
-  echo "    ./ligar_opencode_charger status   # Status atual"
+  echo "    ligar_opencode_charger          # Inicia com rotação automática"
+  echo "    ligar_opencode_charger vpn      # Apenas conecta VPN (sem OpenCode)"
+  echo "    ligar_opencode_charger ip       # Mostra IP atual"
+  echo "    ligar_opencode_charger list     # Lista VPNs disponíveis"
+  echo "    ligar_opencode_charger reset    # Reseta VPNs usadas/queimadas"
+  echo "    ligar_opencode_charger status   # Status atual"
 }
 
 # =============================================================================
@@ -708,19 +853,20 @@ cmd_vpn_only() {
     ip=$(<"$CACHE_DIR/current-ip.txt")
     log "VPN ativa! IP: $ip"
     echo
-    echo "  Pressione Ctrl+C para desconectar"
+    log "Abrindo shell isolado — só este terminal usa essa VPN"
+    echo "    (o resto do sistema não é afetado; se a VPN cair, troca sozinho)"
+    echo "    Digite 'exit' para encerrar e desconectar"
+    echo
 
-    # Mantém rodando até Ctrl+C
-    while true; do
-      sleep 60
-      if ! ip link show | grep -q "^[0-9]*: tun"; then
-        warn "VPN caiu, tentando reconectar..."
-        if ! rotate_vpn; then
-          err "Sem mais VPNs disponíveis"
-          break
-        fi
-      fi
-    done
+    # Rotaciona em background se a VPN cair, sem afetar o shell do usuário
+    vpn_watchdog &
+    local watchdog_pid=$!
+
+    ns_exec_user bash -l || true
+
+    kill "$watchdog_pid" 2>/dev/null || true
+    disconnect_vpn
+    log "Shell encerrado, VPN desconectada"
   else
     err "Falha ao conectar VPN"
     mark_burned "$vpn_name"
@@ -888,6 +1034,13 @@ cmd_status() {
   echo "  📊 Status Atual"
   echo
 
+  # Namespace isolado
+  if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
+    log "Namespace isolado: $NETNS_NAME (ativo)"
+  else
+    warn "Namespace isolado: não criado ainda (roda 'setup' ou 'vpn')"
+  fi
+
   # VPN
   if [[ -f "$VPN_STATUS_FILE" ]]; then
     local vpn_name ip
@@ -936,16 +1089,16 @@ cmd_status() {
 
 cmd_help() {
   banner
-  echo "  Uso: ./ligar_opencode_charger [comando]"
+  echo "  Uso: ligar_opencode_charger [comando]   (depois do setup, roda de qualquer pasta)"
   echo
   echo "  Comandos:"
   echo "    (sem args)    🚀 Modo principal: VPN + OpenCode + Watchdog"
-  echo "    vpn           🌐 Apenas conecta VPN (sem OpenCode)"
+  echo "    vpn           🌐 Conecta VPN isolada e abre um shell (só esse terminal usa a VPN)"
   echo "    ip            🌍 Mostra IP atual (com e sem VPN)"
   echo "    list          📋 Lista VPNs disponíveis e status"
   echo "    reset         🔄 Reseta VPNs usadas/queimadas"
   echo "    status        📊 Status atual da VPN, OpenCode e Watchdog"
-  echo "    setup         ⚙️  Diagnóstico e configuração inicial"
+  echo "    setup         ⚙️  Diagnóstico, configuração inicial e instalação global"
   echo "    help          📖 Esta ajuda"
   echo "    version       📦 Versão"
   echo
@@ -953,14 +1106,19 @@ cmd_help() {
   echo "    VPN configs:  $VPN_CONFIG_DIR/  (pasta configs/ na raiz do projeto)"
   echo "    Cache:        $CACHE_DIR/"
   echo
+  echo "  Isolamento:"
+  echo "    Toda VPN roda dentro do network namespace '$NETNS_NAME' (criado no setup)."
+  echo "    Só o OpenVPN e o OpenCode iniciados por este script usam essa rede —"
+  echo "    o resto do sistema (outras VPNs, Docker, Tailscale, DNS) não é afetado."
+  echo
   echo "  Fluxo principal:"
   echo "    1. Lê próxima VPN não queimada/não usada"
-  echo "    2. Conecta via OpenVPN (precisa sudo)"
+  echo "    2. Conecta via OpenVPN dentro do namespace isolado (precisa sudo)"
   echo "    3. Testa IP e conectividade"
   echo "    4. Inicia OpenCode e testa com 'Olá'"
   echo "    5. Watchdog monitora a cada ${WATCHDOG_INTERVAL}s"
   echo "    6. Se VPN cair → troca para próxima automaticamente"
-  echo "    7. Ao sair → desconecta VPN e limpa tudo"
+  echo "    7. Ao sair → desconecta VPN e limpa tudo (namespace fica pronto pro próximo uso)"
   echo
   echo "  VPNBOOK:"
   echo "    Baixe .ovpn de https://www.vpnbook.com/freevpn"
