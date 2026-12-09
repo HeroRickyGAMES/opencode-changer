@@ -410,32 +410,18 @@ test_vpn() {
     fi
   fi
 
-  # Prepara PID file com permissões corretas ANTES de iniciar openvpn
-  # openvpn roda como root (via sudo) e precisa escrever no PID file
   rm -f "$VPN_PID_FILE"
-  : > "$VPN_PID_FILE"
-  chmod 644 "$VPN_PID_FILE"
 
-  # Conecta VPN dentro do namespace isolado, usando --daemon (mais robusto
-  # que background &). --daemon faz openvpn forkar corretamente e o
-  # processo filho continua. --writepid faz openvpn escrever seu próprio
-  # PID no arquivo (precisa permissão)
-  # Guardado com "|| true": o lançador do --daemon pode sair com código
-  # != 0 só por causa do fork/daemonize, sem significar falha de verdade
-  # (quem decide se funcionou é o kill -0 no PID logo abaixo)
+  # Conecta VPN dentro do namespace, em background via "&" do shell (não
+  # --daemon do openvpn). Testamos e --daemon dentro de "ip netns exec"
+  # falha ao abrir a interface TUN (fd inválido); em primeiro plano/"&"
+  # funciona normalmente.
   ns_exec openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
-    --log-append "$CACHE_DIR/vpn.log" \
-    --daemon \
-    --writepid "$VPN_PID_FILE" 2>&1 || true
+    --log-append "$CACHE_DIR/vpn.log" > /dev/null 2>&1 &
+  local vpn_pid=$!
+  echo "$vpn_pid" > "$VPN_PID_FILE"
 
-  # Aguarda o daemonizar e criação do PID file
   sleep 3
-
-  # Lê o PID que o openvpn escreveu (é o PID do processo openvpn, não do sudo)
-  local vpn_pid=""
-  if [[ -f "$VPN_PID_FILE" ]]; then
-    vpn_pid=$(<"$VPN_PID_FILE")
-  fi
 
   # Ajusta dono do log (openvpn roda como root)
   sudo chown "$(id -u):$(id -g)" "$CACHE_DIR/vpn.log" 2>/dev/null || true
