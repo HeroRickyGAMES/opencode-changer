@@ -33,13 +33,21 @@ VPN_PID_FILE="$CACHE_DIR/vpn.pid"
 DESKTOP_PID_FILE="$CACHE_DIR/desktop.pid"
 USED_VPNS_FILE="$CACHE_DIR/used-vpns.txt"
 BURNED_VPNS_FILE="$CACHE_DIR/burned-vpns.txt"
+TOOLS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-charger/bin"
 mkdir -p "$CACHE_DIR" "$VPN_CONFIG_DIR"
+
+# tun2socks (Outline/Shadowsocks): não tem no apt, o setup baixa do GitHub
+TUN2SOCKS_BIN="${TUN2SOCKS_BIN:-$(command -v tun2socks 2>/dev/null || echo "$TOOLS_DIR/tun2socks")}"
+VPNBOOK_BASE_URL="https://www.vpnbook.com"
 
 # ---- Config ----
 VPN_CONNECT_TIMEOUT=30
 VPN_TEST_TIMEOUT=10
 HELLO_MESSAGE="Olá"
 OPENCODE_TEST_TIMEOUT=15
+# Modelo usado no teste. Sem "-m", o "opencode run" usa o último modelo
+# escolhido na TUI. Sobrescreva: OPENCODE_MODEL=opencode/outro ligar_opencode_charger
+OPENCODE_MODEL="${OPENCODE_MODEL:-opencode/big-pickle}"
 
 # Caminho absoluto do opencode, resolvido aqui (PATH normal do usuário).
 # "sudo" reseta o PATH pros diretórios padrão do sistema, então "opencode"
@@ -71,6 +79,9 @@ NETNS_SUBNET="10.200.200.0/24"
 NETNS_HOST_IP="10.200.200.1/24"
 NETNS_NS_IP="10.200.200.2/24"
 NETNS_GATEWAY="10.200.200.1"
+WG_IFACE="oc-wg0"
+SS_IFACE="oc-ss0"
+SS_ADDR="198.18.0.1/15"
 # Roda um comando dentro do namespace (como root - openvpn/ip precisam)
 ns_exec() { sudo ip netns exec "$NETNS_NAME" "$@"; }
 
@@ -177,13 +188,8 @@ cleanup() {
   # Mata qualquer openvpn órfão nosso
   pkill -f "opencode-charger" 2>/dev/null || true
 
-  # Remove interfaces tun órfãs de dentro do namespace (não afeta o host)
-  if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
-    while read -r tun_name; do
-      [[ -n "$tun_name" ]] || continue
-      ns_exec ip link delete "$tun_name" 2>/dev/null || true
-    done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun' || true)
-  fi
+  # Túneis (openvpn/pppd/tun2socks) e interfaces órfãs do namespace (não afeta o host)
+  kill_ns_tunnels
 }
 
 # =============================================================================
@@ -258,9 +264,31 @@ get_ip_in_netns() {
 #  VPN MANAGEMENT
 # =============================================================================
 
-# Lista VPNs disponíveis no diretório de config
+# Lista VPNs disponíveis no diretório de config. O tipo vem da extensão:
+#   .ovpn = OpenVPN | .conf = WireGuard | .ss = Outline (chave ss://) | .pptp = PPTP (host)
 list_vpns() {
-  find "$VPN_CONFIG_DIR" -name "*.ovpn" -type f 2>/dev/null | sort
+  find "$VPN_CONFIG_DIR" -maxdepth 1 -type f \
+    \( -name "*.ovpn" -o -name "*.conf" -o -name "*.ss" -o -name "*.pptp" \) 2>/dev/null | sort
+}
+
+vpn_type() {
+  case "$1" in
+    *.ovpn) echo openvpn ;;
+    *.conf) echo wireguard ;;
+    *.ss)   echo outline ;;
+    *.pptp) echo pptp ;;
+    *)      echo desconhecido ;;
+  esac
+}
+
+# Imprime a ferramenta que falta pra conectar essa config (vazio = pode usar)
+vpn_missing_tool() {
+  case "$(vpn_type "$1")" in
+    openvpn)   has openvpn || echo openvpn ;;
+    wireguard) has wg || echo wireguard-tools ;;
+    outline)   [[ -x "$TUN2SOCKS_BIN" ]] || echo tun2socks ;;
+    pptp)      { has pptp && has pppd; } || echo pptp-linux ;;
+  esac
 }
 
 # Conta VPNs disponíveis
@@ -325,6 +353,11 @@ get_next_vpn() {
     done
     [[ "$is_used" == true ]] && continue
 
+    # Sem a ferramenta do protocolo: pula sem queimar (não é culpa da VPN)
+    if [[ -n "$(vpn_missing_tool "$vpn")" ]]; then
+      continue
+    fi
+
     echo "$vpn"
     return 0
   done
@@ -367,10 +400,11 @@ ensure_vpnbook_credentials() {
     return 0
   fi
 
-  echo
+  # Mensagens vão pro stderr: quem chama captura o stdout como caminho do arquivo
+  echo >&2
   warn "VPNBOOK detectado - requer autenticação (user: vpnbook)"
-  echo "  Buscando senha atual em https://www.vpnbook.com/freevpn..."
-  echo
+  echo "  Buscando senha atual em https://www.vpnbook.com/freevpn..." >&2
+  echo >&2
 
   # Tenta buscar senha atual do site
   local password
@@ -378,15 +412,15 @@ ensure_vpnbook_credentials() {
 
   if [[ -z "$password" ]]; then
     warn "Não conseguiu buscar senha do site (pode estar offline)"
-    echo "  A senha muda semanalmente - veja https://www.vpnbook.com/freevpn"
-    echo
+    echo "  A senha muda semanalmente - veja https://www.vpnbook.com/freevpn" >&2
+    echo >&2
 
     # Fallback: pergunta manual
     if [[ ! -t 0 ]]; then
       read -r password
     else
       read -rsp "  Digite a senha atual do VPNBOOK: " password
-      echo
+      echo >&2
     fi
 
     if [[ -z "$password" ]]; then
@@ -424,13 +458,24 @@ get_vpn_credentials() {
   return 0
 }
 
-# Analisa o log do OpenVPN e mostra um diagnóstico curto e útil (em vez de
+# Analisa o log do túnel e mostra um diagnóstico curto e útil (em vez de
 # despejar o log cru, que no caso do erro de TUN repete a mesma linha ~20x)
 diagnose_vpn_log() {
   local log_file="$1"
+  local kind="${2:-openvpn}"
   [[ -f "$log_file" ]] || return 0
 
-  if grep -q "File descriptor in bad state" "$log_file"; then
+  if [[ "$kind" == pptp ]] && grep -qi "MPPE" "$log_file"; then
+    err "PPTP: criptografia MPPE não negociada"
+    echo "  Verifique o módulo do kernel: sudo modprobe ppp_mppe"
+  elif [[ "$kind" == pptp ]] && grep -qi "authentication failed\|CHAP authentication failed" "$log_file"; then
+    err "PPTP: autenticação falhou (senha VPNBOOK desatualizada?)"
+    echo "  Apague $VPNBOOK_CREDS_FILE e rode o setup de novo"
+  elif [[ "$kind" == pptp ]] && grep -qi "LCP: timeout\|GRE" "$log_file"; then
+    err "PPTP: sem resposta do servidor (GRE bloqueado no caminho ou servidor fora do ar)"
+  elif [[ "$kind" == wireguard ]] && grep -qi "Unknown device type\|not supported" "$log_file"; then
+    err "WireGuard: módulo do kernel indisponível (sudo modprobe wireguard)"
+  elif grep -q "File descriptor in bad state" "$log_file"; then
     err "Falha ao abrir a interface TUN (fd inválido)"
     echo "  Causas comuns:"
     echo "    - Módulo tun não carregado: sudo modprobe tun"
@@ -447,81 +492,263 @@ diagnose_vpn_log() {
     echo "  Rode de novo e digite a senha de sudo quando pedir"
   else
     # Diagnóstico desconhecido: mostra só as linhas únicas, sem repetição
-    err "OpenVPN falhou (motivo não identificado)"
+    err "$kind falhou (motivo não identificado)"
     echo "  --- Últimas linhas (sem repetições) ---"
     tail -20 "$log_file" | uniq | tail -5
     echo "  ----------------------------------------"
   fi
 }
 
-# Testa se VPN está funcionando (conecta e testa IP)
-test_vpn() {
+# Manda todo o tráfego do namespace pela interface do túnel. Usa 0/1 + 128/1
+# (igual ao redirect-gateway def1 do OpenVPN): mais específicas que a default
+# via veth, que continua lá pra alcançar o próprio servidor VPN
+route_all_via() {
+  ns_exec ip route replace 0.0.0.0/1 dev "$1"
+  ns_exec ip route replace 128.0.0.0/1 dev "$1"
+}
+
+resolve_ipv4() {
+  getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1 {print $1}'
+}
+
+# Em background via "&" do shell (não --daemon do openvpn). O redirecionamento
+# ">>" é feito pelo PRÓPRIO shell (usuário normal, antes do sudo), não pelo
+# openvpn - assim o arquivo de log é sempre criado e com o dono certo, mesmo
+# se o openvpn falhar de cara.
+start_openvpn() {
   local vpn_config="$1"
-  local vpn_name
-  vpn_name=$(basename "$vpn_config")
 
-  step 1 3 "Conectando VPN: $vpn_name"
-
-  # Garante que o namespace isolado existe
-  ensure_netns
-
-  # Limpa interfaces tun órfãs ANTES de conectar (dentro do namespace, não no host)
-  while read -r tun_name; do
-    [[ -n "$tun_name" ]] || continue
-    ns_exec ip link delete "$tun_name" 2>/dev/null || true
-  done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^tun' || true)
-
-  # Garante credenciais (VPNBOOK ou outras)
   local cred_file
   cred_file=$(get_vpn_credentials "$vpn_config") || true
-  if [[ -z "$cred_file" ]]; then
-    # Se não precisa auth (VPN sem auth) ou VPNBOOK sem credenciais
-    if is_vpnbook_config "$vpn_config"; then
-      return 1
-    fi
+  if [[ -z "$cred_file" ]] && is_vpnbook_config "$vpn_config"; then
+    return 1
   fi
 
-  rm -f "$VPN_PID_FILE"
-  : > "$CACHE_DIR/vpn.log"
+  local args=(--config "$vpn_config")
+  if [[ -n "$cred_file" ]]; then
+    args+=(--auth-user-pass "$cred_file")
+  fi
 
-  # Conecta VPN dentro do namespace, em background via "&" do shell (não
-  # --daemon do openvpn). O redirecionamento ">>" é feito pelo PRÓPRIO
-  # shell (usuário normal, antes do sudo), não pelo openvpn - assim o
-  # arquivo de log é sempre criado e com o dono certo, mesmo se o
-  # openvpn falhar de cara.
-  ns_exec openvpn --config "$vpn_config" --auth-user-pass "$cred_file" \
-    < /dev/null >> "$CACHE_DIR/vpn.log" 2>&1 &
+  ns_exec openvpn "${args[@]}" < /dev/null >> "$CACHE_DIR/vpn.log" 2>&1 &
   local vpn_pid=$!
   echo "$vpn_pid" > "$VPN_PID_FILE"
 
   sleep 3
 
   # Verifica se o processo openvpn está rodando (roda como root, kill -0 precisa de sudo)
-  if [[ -z "$vpn_pid" ]] || ! sudo kill -0 "$vpn_pid" 2>/dev/null; then
-    diagnose_vpn_log "$CACHE_DIR/vpn.log"
+  if ! sudo kill -0 "$vpn_pid" 2>/dev/null; then
+    diagnose_vpn_log "$CACHE_DIR/vpn.log" openvpn
+    return 1
+  fi
+}
+
+# WireGuard sem wg-quick: a interface é criada no host e só depois movida pro
+# namespace. O socket UDP fica no namespace onde a interface nasceu, então o
+# tráfego cifrado sai direto pela rede do host e só o decifrado entra no namespace.
+start_wireguard() {
+  local conf="$1"
+  local log_file="$CACHE_DIR/vpn.log"
+
+  # "wg setconf" só aceita as chaves do próprio wg; Address/DNS/MTU/... são do wg-quick
+  local wg_conf
+  wg_conf=$(mktemp)
+  tr -d '\r' < "$conf" \
+    | grep -viE '^[[:space:]]*(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' \
+    > "$wg_conf" || true
+
+  sudo ip link del "$WG_IFACE" 2>/dev/null || true
+  if ! sudo ip link add "$WG_IFACE" type wireguard >> "$log_file" 2>&1 \
+     || ! sudo wg setconf "$WG_IFACE" "$wg_conf" >> "$log_file" 2>&1 \
+     || ! sudo ip link set "$WG_IFACE" netns "$NETNS_NAME" >> "$log_file" 2>&1; then
+    rm -f "$wg_conf"
+    sudo ip link del "$WG_IFACE" 2>/dev/null || true
+    diagnose_vpn_log "$log_file" wireguard
+    return 1
+  fi
+  rm -f "$wg_conf"
+
+  # IPv6 é ignorado: o namespace só tem rota IPv4
+  local addr
+  while read -r addr; do
+    [[ -n "$addr" && "$addr" != *:* ]] || continue
+    ns_exec ip addr add "$addr" dev "$WG_IFACE" >> "$log_file" 2>&1 || true
+  done < <(tr -d '\r' < "$conf" | sed -nE 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*//Ip' | tr ',' '\n' | tr -d ' ')
+
+  local mtu
+  mtu=$(tr -d '\r' < "$conf" | sed -nE 's/^[[:space:]]*MTU[[:space:]]*=[[:space:]]*([0-9]+).*/\1/Ip' | head -1)
+  ns_exec ip link set "$WG_IFACE" mtu "${mtu:-1420}" up
+  route_all_via "$WG_IFACE"
+}
+
+# Outline = Shadowsocks. O tun2socks cria uma interface TUN no namespace e
+# repassa tudo que entra nela pro servidor Shadowsocks.
+start_outline() {
+  local conf="$1"
+  local log_file="$CACHE_DIR/vpn.log"
+
+  local url
+  url=$(grep -m1 -oE 'ss://[^[:space:]]+' "$conf" || true)
+  url=${url%%\?*}
+  url=${url%/}
+  if [[ -z "$url" || "$url" != *@*:* ]]; then
+    err "Chave ss:// inválida em $(basename "$conf")"
     return 1
   fi
 
-  # Aguarda conexão estabelecer (aceita qualquer tun*)
+  local userinfo hostport host port
+  userinfo=${url#ss://}
+  userinfo=${userinfo%@*}
+  hostport=${url##*@}
+  host=${hostport%:*}
+  port=${hostport##*:}
+
+  # SIP002: "método:senha" vem em base64 (url-safe, às vezes sem padding)
+  local method_pass="$userinfo"
+  if [[ "$userinfo" != *:* ]]; then
+    local b64
+    b64=$(tr '_-' '/+' <<<"$userinfo")
+    while (( ${#b64} % 4 )); do b64+="="; done
+    method_pass=$(base64 -d <<<"$b64" 2>/dev/null || true)
+  fi
+  if [[ "$method_pass" != *:* ]]; then
+    err "Não conseguiu decodificar a chave ss:// de $(basename "$conf")"
+    return 1
+  fi
+
+  # Resolve no host: dentro do namespace o DNS já sairia pelo próprio túnel
+  local server_ip
+  server_ip=$(resolve_ipv4 "$host")
+  if [[ -z "$server_ip" ]]; then
+    err "Não conseguiu resolver $host"
+    return 1
+  fi
+  ns_exec ip route replace "$server_ip/32" via "$NETNS_GATEWAY"
+
+  ns_exec "$TUN2SOCKS_BIN" -device "tun://$SS_IFACE" \
+    -proxy "ss://$method_pass@$server_ip:$port" \
+    -interface "$NETNS_VETH_NS" -loglevel warn \
+    < /dev/null >> "$log_file" 2>&1 &
+  echo "$!" > "$VPN_PID_FILE"
+
+  local up=false
+  for _ in {1..20}; do
+    if ns_exec ip link show "$SS_IFACE" &>/dev/null; then
+      up=true
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$up" != true ]]; then
+    diagnose_vpn_log "$log_file" outline
+    return 1
+  fi
+
+  ns_exec ip addr add "$SS_ADDR" dev "$SS_IFACE" 2>/dev/null || true
+  ns_exec ip link set "$SS_IFACE" up
+  route_all_via "$SS_IFACE"
+}
+
+# PPTP via pppd + pptp-linux. Usa o mesmo usuário/senha do OpenVPN do VPNBOOK.
+# As rotas pelo ppp* são adicionadas em test_vpn, depois que o IPCP termina.
+start_pptp() {
+  local conf="$1"
+  local log_file="$CACHE_DIR/vpn.log"
+
+  local host server_ip
+  host=$(grep -m1 -oE '[A-Za-z0-9.-]+' "$conf" || true)
+  server_ip=$(resolve_ipv4 "$host")
+  if [[ -z "$server_ip" ]]; then
+    err "Não conseguiu resolver o servidor PPTP '$host'"
+    return 1
+  fi
+
+  local cred_file
+  cred_file=$(ensure_vpnbook_credentials) || return 1
+
+  # GRE atravessando o NAT do host precisa do helper de conntrack do PPTP
+  # (desde o kernel 4.7 ele não é mais associado automaticamente)
+  sudo modprobe -q nf_conntrack_pptp 2>/dev/null || true
+  sudo modprobe -q nf_nat_pptp 2>/dev/null || true
+  sudo modprobe -q ppp_mppe 2>/dev/null || true
+  sudo iptables -t raw -C PREROUTING -i "$NETNS_VETH_HOST" -p tcp --dport 1723 -j CT --helper pptp 2>/dev/null \
+    || sudo iptables -t raw -A PREROUTING -i "$NETNS_VETH_HOST" -p tcp --dport 1723 -j CT --helper pptp 2>/dev/null \
+    || true
+
+  ns_exec ip route replace "$server_ip/32" via "$NETNS_GATEWAY"
+
+  # Usuário/senha num arquivo de opções (600), não na linha de comando (visível no ps)
+  local opts="$CACHE_DIR/pptp-options"
+  (
+    umask 077
+    printf 'name %s\npassword %s\n' "$(sed -n 1p "$cred_file")" "$(sed -n 2p "$cred_file")" > "$opts"
+  )
+
+  ns_exec pppd nodetach file "$opts" pty "pptp $server_ip --nolaunchpppd" \
+    remotename PPTP require-mppe-128 refuse-eap refuse-pap refuse-chap refuse-mschap \
+    noauth nobsdcomp nodeflate nodefaultroute noipdefault logfd 2 \
+    < /dev/null >> "$log_file" 2>&1 &
+  echo "$!" > "$VPN_PID_FILE"
+}
+
+# Testa se VPN está funcionando (conecta e testa IP)
+test_vpn() {
+  local vpn_config="$1"
+  local vpn_name vpn_kind
+  vpn_name=$(basename "$vpn_config")
+  vpn_kind=$(vpn_type "$vpn_config")
+
+  step 1 3 "Conectando VPN ($vpn_kind): $vpn_name"
+
+  # Garante que o namespace isolado existe
+  ensure_netns
+
+  # Derruba qualquer túnel anterior; senão o tráfego continua saindo pelo túnel velho
+  kill_ns_tunnels
+
+  rm -f "$VPN_PID_FILE"
+  : > "$CACHE_DIR/vpn.log"
+
+  local iface_prefix
+  case "$vpn_kind" in
+    openvpn)   iface_prefix="tun";       start_openvpn "$vpn_config"   || return 1 ;;
+    wireguard) iface_prefix="$WG_IFACE"; start_wireguard "$vpn_config" || return 1 ;;
+    outline)   iface_prefix="$SS_IFACE"; start_outline "$vpn_config"   || return 1 ;;
+    pptp)      iface_prefix="ppp";       start_pptp "$vpn_config"      || return 1 ;;
+    *)
+      err "Tipo de config desconhecido: $vpn_name"
+      return 1
+      ;;
+  esac
+
+  # Aguarda a interface do túnel subir COM endereço IPv4 (tun* do OpenVPN,
+  # ppp* depois do IPCP, ou as interfaces que nós mesmos configuramos)
   step 2 3 "Aguardando conexão VPN..."
-  local connected=false
-  for i in {1..30}; do
-    if ns_exec ip link show | grep -q "^[0-9]*: tun"; then
+  local connected=false iface=""
+  for _ in $(seq 1 "$VPN_CONNECT_TIMEOUT"); do
+    iface=$(ns_exec ip -o -4 addr show 2>/dev/null | awk '{print $2}' | grep -m1 "^$iface_prefix" || true)
+    if [[ -n "$iface" ]]; then
       connected=true
+      break
+    fi
+    # Processo do túnel morreu: não adianta esperar o timeout inteiro
+    if [[ -f "$VPN_PID_FILE" && ! -d "/proc/$(<"$VPN_PID_FILE")" ]]; then
       break
     fi
     sleep 1
   done
 
   if [[ "$connected" != true ]]; then
-    err "VPN não conectou (nenhuma interface tun* apareceu)"
-    sudo kill "$vpn_pid" 2>/dev/null || true
-    sudo pkill -P "$vpn_pid" 2>/dev/null || true
-    diagnose_vpn_log "$CACHE_DIR/vpn.log"
+    err "VPN não conectou (interface $iface_prefix* não subiu com IP)"
+    kill_ns_tunnels
+    diagnose_vpn_log "$CACHE_DIR/vpn.log" "$vpn_kind"
     return 1
   fi
 
-  log "VPN conectada (interface tun ativa)"
+  if [[ "$vpn_kind" == pptp ]]; then
+    route_all_via "$iface"
+  fi
+
+  log "VPN conectada (interface $iface ativa)"
 
   # Aguarda rotas estabilizarem (VPNBOOK precisa ~5s após tun up)
   log "Aguardando rotas VPN estabilizarem..."
@@ -534,8 +761,7 @@ test_vpn() {
 
   if [[ -z "$ip" ]]; then
     err "Não conseguiu obter IP via VPN"
-    sudo kill "$vpn_pid" 2>/dev/null || true
-    sudo pkill -P "$vpn_pid" 2>/dev/null || true
+    kill_ns_tunnels
     return 1
   fi
 
@@ -546,16 +772,55 @@ test_vpn() {
   return 0
 }
 
+# Mata todo túnel rodando dentro do namespace (openvpn, pppd/pptp, tun2socks)
+# e apaga as interfaces que sobraram. O PID salvo em $VPN_PID_FILE é o do
+# "sudo", não o do processo real, então kill/pkill -P nele não alcança o
+# túnel e cada troca de VPN deixava o anterior vivo.
+kill_ns_tunnels() {
+  # A interface WireGuard nasce no host; se falhou antes de mover, ficou lá
+  if ip link show "$WG_IFACE" &>/dev/null; then
+    sudo ip link del "$WG_IFACE" 2>/dev/null || true
+  fi
+  rm -f "$CACHE_DIR/pptp-options"
+
+  ip netns list 2>/dev/null | grep -q "^$NETNS_NAME" || return 0
+
+  local pid pids=()
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+      openvpn|pppd|pptp|tun2socks*) pids+=("$pid") ;;
+    esac
+  done < <(sudo ip netns pids "$NETNS_NAME" 2>/dev/null || true)
+
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    sudo kill "${pids[@]}" 2>/dev/null || true
+    local alive=true
+    for _ in {1..10}; do
+      alive=false
+      for pid in "${pids[@]}"; do
+        [[ -d "/proc/$pid" ]] && alive=true
+      done
+      [[ "$alive" == true ]] || break
+      sleep 0.5
+    done
+    if [[ "$alive" == true ]]; then
+      sudo kill -9 "${pids[@]}" 2>/dev/null || true
+    fi
+  fi
+
+  local link
+  while read -r link; do
+    case "$link" in
+      tun*|ppp*|"$WG_IFACE"|"$SS_IFACE") ns_exec ip link delete "$link" 2>/dev/null || true ;;
+    esac
+  done < <(ns_exec ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 || true)
+}
+
 # Desconecta VPN atual
 disconnect_vpn() {
-  if [[ -f "$VPN_PID_FILE" ]]; then
-    local pid
-    pid=$(<"$VPN_PID_FILE")
-    sudo kill "$pid" 2>/dev/null || true
-    sudo pkill -P "$pid" 2>/dev/null || true
-    rm -f "$VPN_PID_FILE"
-  fi
-  rm -f "$VPN_STATUS_FILE" "$CACHE_DIR/current-ip.txt"
+  kill_ns_tunnels
+  rm -f "$VPN_PID_FILE" "$VPN_STATUS_FILE" "$CACHE_DIR/current-ip.txt"
 }
 
 # =============================================================================
@@ -570,7 +835,7 @@ test_opencode() {
   local timeout="${1:-$OPENCODE_TEST_TIMEOUT}"
 
   local output
-  output=$(ns_exec_user timeout "$timeout" "$OPENCODE_BIN" run "$HELLO_MESSAGE" 2>&1) || true
+  output=$(ns_exec_user timeout "$timeout" "$OPENCODE_BIN" run -m "$OPENCODE_MODEL" "$HELLO_MESSAGE" 2>&1) || true
 
   echo "  --- Resposta do OpenCode ---" >&2
   echo "$output" >&2
@@ -623,16 +888,117 @@ install_global() {
   esac
 }
 
+vpnbook_page() {
+  curl -sL --max-time 15 -A "Mozilla/5.0" "$VPNBOOK_BASE_URL/freevpn/$1" 2>/dev/null
+}
+
+# Outline: a página lista uma chave ss:// por servidor. A chave embute a senha
+# do VPNBOOK, então é regerada a cada setup. Imprime quantas importou.
+import_vpnbook_outline() {
+  local html keys=()
+  html=$(vpnbook_page outline-vpn) || return 1
+  mapfile -t keys < <(grep -oE 'ss://[A-Za-z0-9+/=_-]+@[A-Za-z0-9.-]+:[0-9]+' <<<"$html" | sort -u || true)
+  [[ ${#keys[@]} -gt 0 ]] || return 1
+
+  rm -f "$VPN_CONFIG_DIR"/vpnbook-*-outline.ss
+  local key server
+  for key in "${keys[@]}"; do
+    server=${key##*@}
+    server=${server%%.*}
+    ( umask 077; echo "$key" > "$VPN_CONFIG_DIR/vpnbook-$server-outline.ss" )
+  done
+  echo "${#keys[@]}"
+}
+
+# PPTP: só a lista de hosts (usuário/senha são os mesmos do OpenVPN)
+import_vpnbook_pptp() {
+  local html hosts=()
+  html=$(vpnbook_page pptp-vpn) || return 1
+  mapfile -t hosts < <(grep -oE '\b[a-z]{2}[0-9]+\.vpnbook\.com' <<<"$html" | sort -u || true)
+  [[ ${#hosts[@]} -gt 0 ]] || return 1
+
+  rm -f "$VPN_CONFIG_DIR"/vpnbook-*-pptp.pptp
+  local host
+  for host in "${hosts[@]}"; do
+    echo "$host" > "$VPN_CONFIG_DIR/vpnbook-${host%%.*}-pptp.pptp"
+  done
+  echo "${#hosts[@]}"
+}
+
+# Baixa o tun2socks (github.com/xjasonlyu/tun2socks) pra ~/.local/share
+install_tun2socks() {
+  if [[ -x "$TUN2SOCKS_BIN" ]]; then
+    log "tun2socks: OK ($TUN2SOCKS_BIN)"
+    return 0
+  fi
+
+  local arch
+  case "$(uname -m)" in
+    x86_64)        arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *)
+      warn "tun2socks: arquitetura $(uname -m) sem download automático"
+      return 1
+      ;;
+  esac
+  if ! has unzip; then
+    warn "tun2socks: precisa do unzip pra instalar (sudo apt install unzip)"
+    return 1
+  fi
+
+  local tmp
+  tmp=$(mktemp -d)
+  if curl -fsSL --max-time 120 -o "$tmp/tun2socks.zip" \
+       "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-linux-$arch.zip" \
+     && unzip -q -o "$tmp/tun2socks.zip" -d "$tmp"; then
+    mkdir -p "$TOOLS_DIR"
+    install -m 755 "$tmp/tun2socks-linux-$arch" "$TOOLS_DIR/tun2socks"
+    TUN2SOCKS_BIN="$TOOLS_DIR/tun2socks"
+    log "tun2socks instalado em $TUN2SOCKS_BIN"
+  else
+    warn "tun2socks: falha no download (Outline fica desativado)"
+  fi
+  rm -rf "$tmp"
+  [[ -x "$TUN2SOCKS_BIN" ]]
+}
+
+# Checa um arquivo de config sem conectar. Imprime o problema (vazio = OK).
+check_vpn_config() {
+  local vpn="$1"
+  case "$(vpn_type "$vpn")" in
+    openvpn)
+      local cred_file
+      cred_file=$(get_vpn_credentials "$vpn") || true
+      if is_vpnbook_config "$vpn" && [[ -z "$cred_file" ]]; then
+        echo "não foi possível garantir a senha VPNBOOK"
+      fi
+      ;;
+    wireguard)
+      if ! grep -qi '^\[Interface\]' "$vpn" || ! grep -qi '^[[:space:]]*PrivateKey' "$vpn"; then
+        echo "não parece um .conf do WireGuard (sem [Interface]/PrivateKey)"
+      elif [[ -n "$(find "$vpn" -mtime +7 2>/dev/null)" ]]; then
+        echo "tem mais de 7 dias (configs WireGuard do VPNBOOK expiram) - gere outra"
+      fi
+      ;;
+    outline)
+      grep -q '^ss://' "$vpn" || echo "sem chave ss://"
+      ;;
+    pptp)
+      [[ -n "$(ensure_vpnbook_credentials)" ]] || echo "não foi possível garantir a senha VPNBOOK"
+      ;;
+  esac
+}
+
 cmd_setup() {
   banner
   echo "  📋 Configuração do OpenCode Charger v$VERSION"
   echo
 
   # Verifica dependências
-  step 1 5 "Verificando dependências..."
+  step 1 6 "Verificando dependências..."
   local missing=()
 
-  for cmd in openvpn curl opencode; do
+  for cmd in curl opencode; do
     if has "$cmd"; then
       log "$cmd: OK"
     else
@@ -641,22 +1007,51 @@ cmd_setup() {
     fi
   done
 
+  # Ferramentas por protocolo: sem elas, só as configs daquele tipo são puladas
+  local entry
+  for entry in openvpn:openvpn wg:wireguard-tools pptp:pptp-linux pppd:ppp; do
+    if has "${entry%%:*}"; then
+      log "${entry%%:*}: OK"
+    else
+      warn "${entry%%:*}: não encontrado (opcional - VPNs desse tipo serão puladas)"
+      missing+=("${entry#*:}")
+    fi
+  done
+
   if [[ ${#missing[@]} -gt 0 ]]; then
     echo
-    warn "Dependências faltando: ${missing[*]}"
+    warn "Faltando: ${missing[*]}"
     echo "  Instale com:"
     for m in "${missing[@]}"; do
       case "$m" in
-        openvpn) echo "    sudo apt install openvpn" ;;
-        curl) echo "    sudo apt install curl" ;;
         opencode) echo "    curl -fsSL https://opencode.ai/install | bash" ;;
+        *) echo "    sudo apt install $m" ;;
       esac
     done
     echo
   fi
 
+  # Importa o que dá pra importar sozinho do VPNBOOK
+  step 2 6 "Importando VPNs do VPNBOOK (Outline, PPTP)..."
+  local n
+  if n=$(import_vpnbook_outline); then
+    log "Outline: $n servidor(es) importado(s) (chaves ss:// atualizadas)"
+    install_tun2socks || true
+  else
+    warn "Outline: não conseguiu ler $VPNBOOK_BASE_URL/freevpn/outline-vpn (mantendo as configs atuais)"
+  fi
+  if n=$(import_vpnbook_pptp); then
+    log "PPTP: $n servidor(es) importado(s)"
+  else
+    warn "PPTP: não conseguiu ler $VPNBOOK_BASE_URL/freevpn/pptp-vpn (mantendo as configs atuais)"
+  fi
+  echo "  WireGuard: o VPNBOOK exige captcha pra gerar a config, então é manual:"
+  echo "    1. Acesse $VPNBOOK_BASE_URL/freevpn/wireguard-vpn"
+  echo "    2. Escolha servidor/porta, resolva o captcha e baixe o .conf"
+  echo "    3. Salve em $VPN_CONFIG_DIR/ (cada config vale 7 dias)"
+
   # Verifica VPN configs
-  step 2 5 "Verificando configurações VPN..."
+  step 3 6 "Verificando configurações VPN..."
   local vpn_count
   vpn_count=$(count_vpns)
 
@@ -665,28 +1060,28 @@ cmd_setup() {
     echo
     echo "  📥 Como adicionar VPNs do VPNBOOK:"
     echo "  1. Acesse: https://www.vpnbook.com/freevpn"
-    echo "  2. Baixe os arquivos .ovpn (OpenVPN)"
+    echo "  2. Baixe os arquivos .ovpn (OpenVPN) e/ou .conf (WireGuard)"
     echo "  3. Coloque na pasta configs/ do projeto:"
     echo "     $VPN_CONFIG_DIR/"
     echo "  4. Rode este setup novamente"
     echo
-    echo "  Exemplo:"
-    echo "    mkdir -p $VPN_CONFIG_DIR"
-    echo "    cd $VPN_CONFIG_DIR"
-    echo "    wget https://www.vpnbook.com/free-openvpn-account/VPNBook.com-OpenVPN-Euro1.zip"
-    echo "    unzip *.zip"
-    echo "    rm *.zip"
-    echo
   else
+    local kind
     log "$vpn_count configuração(ões) VPN encontrada(s):"
-    list_vpns | while read -r vpn; do
-      echo "    - $(basename "$vpn")"
+    for kind in openvpn wireguard outline pptp; do
+      local total=0
+      while read -r vpn; do
+        if [[ "$(vpn_type "$vpn")" == "$kind" ]]; then
+          total=$((total + 1))
+        fi
+      done < <(list_vpns)
+      echo "    - $kind: $total"
     done
   fi
 
   # Verifica sudo (openvpn/ip/iptables precisam de root - vai pedir senha
   # normalmente quando necessário, sem configuração especial)
-  step 3 5 "Verificando sudo..."
+  step 4 6 "Verificando sudo..."
   if has sudo; then
     log "sudo disponível (pede sua senha quando precisar conectar)"
   else
@@ -695,28 +1090,30 @@ cmd_setup() {
 
   # Checa os arquivos de config e garante a senha (NÃO conecta - quem conecta
   # é './ligar_opencode_charger' e './ligar_opencode_charger vpn')
-  step 4 5 "Verificando arquivos e credenciais..."
+  step 5 6 "Verificando arquivos e credenciais..."
   if [[ $vpn_count -gt 0 ]]; then
     local vpn
     while read -r vpn; do
-      local vpn_name
+      local vpn_name problem tool
       vpn_name=$(basename "$vpn")
       if [[ ! -r "$vpn" ]]; then
-        err "$vpn_name: arquivo .ovpn não pode ser lido"
+        err "$vpn_name: arquivo não pode ser lido"
         continue
       fi
-      local cred_file
-      cred_file=$(get_vpn_credentials "$vpn") || true
-      if is_vpnbook_config "$vpn" && [[ -z "$cred_file" ]]; then
-        err "$vpn_name: não foi possível garantir a senha VPNBOOK"
+      tool=$(vpn_missing_tool "$vpn")
+      problem=$(check_vpn_config "$vpn")
+      if [[ -n "$problem" ]]; then
+        err "$vpn_name: $problem"
+      elif [[ -n "$tool" ]]; then
+        warn "$vpn_name: OK, mas falta $tool (vai ser pulada)"
       else
-        log "$vpn_name: arquivo OK$([[ -n "$cred_file" ]] && echo ", credenciais OK")"
+        log "$vpn_name: OK"
       fi
     done < <(list_vpns)
   fi
 
   # Instala o comando globalmente (symlink em ~/.local/bin)
-  step 5 5 "Instalando comando global..."
+  step 6 6 "Instalando comando global..."
   install_global
 
   echo
@@ -970,7 +1367,13 @@ cmd_list() {
       status="🟡 Usada nesta sessão"
     fi
 
-    echo "  $name  [$status]"
+    local tool
+    tool=$(vpn_missing_tool "$vpn")
+    if [[ -n "$tool" ]]; then
+      status="⚪ Falta $tool"
+    fi
+
+    echo "  $name  [$(vpn_type "$vpn") | $status]"
   done
 
   echo
@@ -989,6 +1392,7 @@ cmd_reset() {
   # Derruba o namespace/veth pra forçar recriação do zero no próximo uso
   # (evita reaproveitar uma configuração de rede antiga/parcial)
   if ip netns list 2>/dev/null | grep -q "^$NETNS_NAME"; then
+    disconnect_vpn
     sudo ip netns del "$NETNS_NAME" 2>/dev/null || true
     log "Namespace $NETNS_NAME removido (será recriado do zero)"
   fi
@@ -1077,7 +1481,8 @@ cmd_help() {
   echo
   echo "  Fluxo principal (sem args):"
   echo "    1. Lê próxima VPN não queimada/não usada"
-  echo "    2. Conecta via OpenVPN dentro do namespace isolado (pede senha de sudo)"
+  echo "    2. Conecta (OpenVPN, WireGuard, Outline ou PPTP) dentro do namespace"
+  echo "       isolado (pede senha de sudo)"
   echo "    3. Testa IP e conectividade"
   echo "    4. Testa OpenCode com 'Olá' — se falhar (rate limit/bloqueio), queima"
   echo "       essa VPN e tenta a próxima"
@@ -1085,9 +1490,11 @@ cmd_help() {
   echo "    6. Ao sair do shell (exit) → desconecta a VPN"
   echo
   echo "  VPNBOOK:"
-  echo "    Baixe .ovpn de https://www.vpnbook.com/freevpn"
-  echo "    Coloque na pasta configs/ do projeto:"
-  echo "    $VPN_CONFIG_DIR/"
+  echo "    Configs em $VPN_CONFIG_DIR/, o tipo vem da extensão:"
+  echo "      .ovpn  OpenVPN    - baixe de https://www.vpnbook.com/freevpn"
+  echo "      .conf  WireGuard  - gere em https://www.vpnbook.com/freevpn/wireguard-vpn (captcha, 7 dias)"
+  echo "      .ss    Outline    - importado pelo 'setup' (chave ss://)"
+  echo "      .pptp  PPTP       - importado pelo 'setup' (host do servidor)"
 }
 
 cmd_version() {

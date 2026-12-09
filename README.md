@@ -136,6 +136,23 @@ Acesse: **https://www.vpnbook.com/freevpn**
 Baixe os arquivos `.ovpn` (OpenVPN). O VPNBOOK oferece vários servidores:
 - Euro1, Euro2, US1, US2, CA1, etc.
 
+### Outros protocolos do VPNBOOK (WireGuard, Outline, PPTP)
+
+O pool aceita 4 tipos de config em `configs/`; o tipo vem da extensão e
+todos entram na mesma rotação (conecta → testa IP → testa "Olá"):
+
+| Extensão | Protocolo | Como entra no pool | Ferramenta |
+|----------|-----------|--------------------|------------|
+| `.ovpn` | OpenVPN | Baixe de https://www.vpnbook.com/freevpn | `openvpn` |
+| `.conf` | WireGuard | **Manual**: gere em https://www.vpnbook.com/freevpn/wireguard-vpn (tem captcha; cada config vale 7 dias) | `wg` (`wireguard-tools`) |
+| `.ss` | Outline (Shadowsocks) | **Automático**: o `setup` importa as chaves `ss://` | `tun2socks` (o `setup` baixa sozinho) |
+| `.pptp` | PPTP | **Automático**: o `setup` importa os hosts (usa o mesmo usuário/senha do OpenVPN) | `pptp` + `pppd` (`pptp-linux`) |
+
+Rode `./ligar_opencode_charger setup` de novo quando a senha do VPNBOOK mudar:
+as chaves do Outline embutem a senha e são regeradas a cada setup.
+Configs cujo programa não está instalado são puladas (aparecem como
+"Falta ..." no `list`), sem serem queimadas.
+
 ### 2. Coloque no diretório de configuração
 
 ```bash
@@ -213,7 +230,10 @@ opencode-changer/
 |----------|-------------|-----------|
 | `opencode` | ✅ Sim | O programa protegido (CLI) |
 | `ai.opencode` | 🖥️ Opcional | OpenCode Desktop (só para o comando `desktop`) |
-| `openvpn` | ✅ Sim | Conectar VPNs |
+| `openvpn` | 🔌 Por protocolo | VPNs `.ovpn` |
+| `wg` (`wireguard-tools`) | 🔌 Por protocolo | VPNs `.conf` (WireGuard) |
+| `tun2socks` | 🔌 Por protocolo | VPNs `.ss` (Outline) — baixado pelo `setup` em `~/.local/share/opencode-charger/bin` |
+| `pptp` + `pppd` (`pptp-linux`) | 🔌 Por protocolo | VPNs `.pptp` |
 | `curl` | ✅ Sim | Testar IP e conectividade |
 | `bash` 4+ | ✅ Sim | Script shell |
 | `sudo` | ✅ Sim | OpenVPN precisa root |
@@ -221,7 +241,7 @@ opencode-changer/
 ### Instalação rápida (Ubuntu/Debian)
 
 ```bash
-sudo apt update && sudo apt install -y openvpn curl
+sudo apt update && sudo apt install -y openvpn wireguard-tools pptp-linux curl unzip
 curl -fsSL https://opencode.ai/install | bash
 ```
 

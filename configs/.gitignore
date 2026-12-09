@@ -1,11 +1,13 @@
 # Ignora arquivos de configuração VPN (podem conter credenciais)
 *.ovpn
 *.conf
+*.ss
+*.pptp
 *.pem
 *.key
 *.crt
 *.auth
-credentials.txt
+*credentials.txt
 auth.txt
 userpass.txt
 
