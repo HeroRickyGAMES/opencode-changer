@@ -265,6 +265,9 @@ test_vpn() {
     --daemon --writepid "$VPN_PID_FILE" \
     --log-append $CACHE_DIR/vpn.log 2>&1
 
+  # Ajusta dono do log (openvpn roda como root)
+  sudo chown "$(id -u):$(id -g)" $CACHE_DIR/vpn.log 2>/dev/null || true
+
   local vpn_pid
   vpn_pid=$(<"$VPN_PID_FILE" 2>/dev/null || echo "")
 
@@ -273,7 +276,7 @@ test_vpn() {
     # Mostra log para debug
     if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      sudo tail -20 $CACHE_DIR/vpn.log
+      tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
@@ -295,7 +298,7 @@ test_vpn() {
     kill "$vpn_pid" 2>/dev/null || true
     if [[ -f $CACHE_DIR/vpn.log ]]; then
       echo "  --- Log OpenVPN ---"
-      sudo tail -20 $CACHE_DIR/vpn.log
+      tail -20 $CACHE_DIR/vpn.log
       echo "  -------------------"
     fi
     return 1
