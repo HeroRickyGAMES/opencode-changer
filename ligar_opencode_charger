@@ -220,9 +220,10 @@ mark_used() {
   echo "$vpn" >> "$USED_VPNS_FILE"
 }
 
-# Reseta VPNs usadas (nova sessão)
+# Reseta histórico (nova sessão) - usadas E queimadas, pra nunca travar
+# esperando um 'reset' manual (principalmente relevante com pool pequeno)
 reset_used() {
-  rm -f "$USED_VPNS_FILE"
+  rm -f "$USED_VPNS_FILE" "$BURNED_VPNS_FILE"
 }
 
 # Pega próxima VPN não queimada e não usada
@@ -503,41 +504,24 @@ disconnect_vpn() {
 
 # Testa OpenCode enviando "Olá" via "opencode run" (não-interativo, dentro do
 # namespace) - "opencode" puro abre uma TUI que não lê stdin via pipe
+# Retorna: 0 = respondeu normal | 1 = limite/bloqueio (queima a VPN) |
+# 2 = outro erro (não é a VPN, não queima)
 test_opencode() {
   local timeout="${1:-$OPENCODE_TEST_TIMEOUT}"
 
-  if ns_exec_user timeout "$timeout" opencode run "$HELLO_MESSAGE" 2>&1 | grep -qi "Olá\|Hello\|Hi\|👋"; then
+  local output
+  output=$(ns_exec_user timeout "$timeout" opencode run "$HELLO_MESSAGE" 2>&1) || true
+
+  echo "  --- Resposta do OpenCode ---" >&2
+  echo "$output" >&2
+  echo "  ----------------------------" >&2
+
+  if echo "$output" | grep -qi "Olá\|Hello\|Hi\|👋"; then
     return 0
-  fi
-
-  return 1
-}
-
-# Rotaciona para próxima VPN
-rotate_vpn() {
-  disconnect_vpn
-
-  local next_vpn
-  next_vpn=$(get_next_vpn) || true
-
-  if [[ -z "$next_vpn" ]]; then
-    err "Todas as VPNs foram usadas ou queimadas!"
-    err "Execute 'reset' para limpar o histórico ou adicione mais VPNs"
+  elif echo "$output" | grep -qi "usage limit\|rate limit\|inference is blocked\|too many requests"; then
     return 1
-  fi
-
-  local vpn_name
-  vpn_name=$(basename "$next_vpn")
-
-  log "Trocando para VPN: $vpn_name"
-  mark_used "$vpn_name"
-
-  if test_vpn "$next_vpn"; then
-    return 0
   else
-    err "VPN $vpn_name falhou, marcando como queimada"
-    mark_burned "$vpn_name"
-    return rotate_vpn
+    return 2
   fi
 }
 
@@ -766,24 +750,35 @@ cmd_main() {
     log "VPN conectada com sucesso"
 
     step 2 2 "Testando OpenCode via VPN..."
-    if ! test_opencode; then
-      err "OpenCode não respondeu com esta VPN (rate limit ou bloqueio?)"
-      mark_burned "$vpn_name"
-      disconnect_vpn
-      continue
-    fi
+    local opencode_rc=0
+    test_opencode || opencode_rc=$?
 
-    log "OpenCode respondendo! 🎉"
-    echo
-    log "Abrindo shell isolado — só este terminal usa essa VPN"
-    echo "    Digite 'exit' para encerrar e desconectar"
-    echo
+    case "$opencode_rc" in
+      0)
+        log "OpenCode respondendo! 🎉"
+        echo
+        log "Abrindo shell isolado — só este terminal usa essa VPN"
+        echo "    Digite 'exit' para encerrar e desconectar"
+        echo
 
-    ns_exec_user bash -l || true
+        ns_exec_user bash -l || true
 
-    disconnect_vpn
-    log "Sessão finalizada, VPN removida"
-    return 0
+        disconnect_vpn
+        log "Sessão finalizada, VPN removida"
+        return 0
+        ;;
+      1)
+        err "Limite de uso/bloqueio detectado — essa VPN tá queimada, tentando a próxima"
+        mark_burned "$vpn_name"
+        disconnect_vpn
+        continue
+        ;;
+      *)
+        err "OpenCode deu erro, mas não parece ser limite (veja a resposta acima) — VPN não foi queimada"
+        disconnect_vpn
+        return 1
+        ;;
+    esac
   done
 }
 
