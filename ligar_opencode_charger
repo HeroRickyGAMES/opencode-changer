@@ -172,68 +172,38 @@ get_next_vpn() {
   return 1
 }
 
-# Busca arquivo de credenciais para a VPN
-get_vpn_credentials() {
+# Arquivo global de credenciais VPNBOOK (mesmo user/senha pra todos os servidores)
+VPNBOOK_CREDS_FILE="$VPN_CONFIG_DIR/vpnbook-credentials.txt"
+
+# Verifica se uma config é VPNBOOK
+is_vpnbook_config() {
   local vpn_config="$1"
   local vpn_name
-  vpn_name=$(basename "$vpn_config" .ovpn)
-
-  # Tenta encontrar arquivo de credenciais na mesma pasta do .ovpn
-  local cred_file="${vpn_config%.ovpn}.auth"
-  if [[ -f "$cred_file" ]]; then
-    echo "$cred_file"
-    return 0
-  fi
-
-  # Tenta arquivo genérico na pasta configs
-  local config_dir
-  config_dir=$(dirname "$vpn_config")
-  cred_file="$config_dir/vpnbook-credentials.txt"
-  if [[ -f "$cred_file" ]]; then
-    echo "$cred_file"
-    return 0
-  fi
-
-  # Tenta no cache (criado pelo usuário na primeira vez)
-  cred_file="$CACHE_DIR/${vpn_name}.auth"
-  if [[ -f "$cred_file" ]]; then
-    echo "$cred_file"
-    return 0
-  fi
-
+  vpn_name=$(basename "$vpn_config")
+  [[ "$vpn_name" == *vpnbook* ]] && return 0
+  grep -qi "vpnbook.com" "$vpn_config" 2>/dev/null && return 0
   return 1
 }
 
-# Cria arquivo de credenciais se não existir
-ensure_vpn_credentials() {
-  local vpn_config="$1"
-  local vpn_name
-  vpn_name=$(basename "$vpn_config" .ovpn)
-
-  local cred_file
-  cred_file=$(get_vpn_credentials "$vpn_config")
-
-  if [[ -n "$cred_file" ]]; then
-    echo "$cred_file"
+# Garante credenciais VPNBOOK (arquivo global, pergunta uma vez)
+ensure_vpnbook_credentials() {
+  # Já tem arquivo global?
+  if [[ -f "$VPNBOOK_CREDS_FILE" ]]; then
+    echo "$VPNBOOK_CREDS_FILE"
     return 0
   fi
 
-  # Não tem credenciais - cria no cache
-  cred_file="$CACHE_DIR/${vpn_name}.auth"
-
   echo
-  warn "VPNBOOK requer autenticação (user: vpnbook)"
-  echo "  A senha muda periodicamente - veja https://www.vpnbook.com/freevpn"
+  warn "VPNBOOK detectado - requer autenticação (user: vpnbook)"
+  echo "  A senha muda semanalmente - veja https://www.vpnbook.com/freevpn"
+  echo "  (Essa senha vale para TODOS os servidores VPNBOOK do pool)"
   echo
 
-  # Tenta ler senha do stdin (se pipe) ou pergunta
   local password=""
   if [[ ! -t 0 ]]; then
-    # Stdin não é terminal - tenta ler
     read -r password
   else
-    # Terminal interativo - pergunta
-    read -rsp "  Digite a senha do VPNBOOK: " password
+    read -rsp "  Digite a senha atual do VPNBOOK: " password
     echo
   fi
 
@@ -242,15 +212,30 @@ ensure_vpn_credentials() {
     return 1
   fi
 
-  # Cria arquivo de credenciais (user: vpnbook, password: fornecida)
-  cat > "$cred_file" <<EOF
+  # Salva arquivo global (user: vpnbook + senha)
+  cat > "$VPNBOOK_CREDS_FILE" <<EOF
 vpnbook
 $password
 EOF
-  chmod 600 "$cred_file"
+  chmod 600 "$VPNBOOK_CREDS_FILE"
 
-  log "Credenciais salvas em $cred_file"
-  echo "$cred_file"
+  log "Credenciais VPNBOOK salvas em $VPNBOOK_CREDS_FILE (válidas para todo o pool)"
+  echo "$VPNBOOK_CREDS_FILE"
+  return 0
+}
+
+# Obtém arquivo de credenciais para a VPN (retorna vazio se não precisa auth)
+get_vpn_credentials() {
+  local vpn_config="$1"
+
+  if is_vpnbook_config "$vpn_config"; then
+    ensure_vpnbook_credentials
+    return $?
+  fi
+
+  # Outras VPNs: procura .auth ao lado do .ovpn (opcional)
+  local cred_file="${vpn_config%.ovpn}.auth"
+  [[ -f "$cred_file" ]] && echo "$cred_file"
   return 0
 }
 
@@ -265,11 +250,14 @@ test_vpn() {
   # Backup do resolv.conf
   cp /etc/resolv.conf /tmp/opencode-charger-resolv.conf.backup 2>/dev/null || true
 
-  # Garante credenciais para VPNBOOK
+  # Garante credenciais (VPNBOOK ou outras)
   local cred_file
-  cred_file=$(ensure_vpn_credentials "$vpn_config")
+  cred_file=$(get_vpn_credentials "$vpn_config")
   if [[ -z "$cred_file" ]]; then
-    return 1
+    # Se não precisa auth (VPN sem auth) ou VPNBOOK sem credenciais
+    if is_vpnbook_config "$vpn_config"; then
+      return 1
+    fi
   fi
 
   # Conecta VPN em background com credenciais
